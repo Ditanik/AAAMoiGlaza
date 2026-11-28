@@ -1,0 +1,8 @@
+{
+  "camera": 0,
+  "mirror": true,
+  "dwell_ms": 700,
+  "alpha": 0.35,
+  "face_width": 1280,
+  "face_height": 720
+}

@@ -1,0 +1,2 @@
+timestamp_ms,face_found,h_raw,v_raw,ear_raw,h_smooth,v_smooth,direction,blink
+0,1,0.4759,0.5309,0.3346,0.4759,0.5309,center,0

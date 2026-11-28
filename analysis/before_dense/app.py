@@ -1,0 +1,874 @@
+#!/usr/bin/env python3
+"""«АААМоиГлаза» — десктопное приложение: взгляд + экранная клавиатура.
+
+Реализация ТЗ:
+  ФТ-1 — трекинг взгляда с веб-камеры (MediaPipe Face Landmarker)
+  ФТ-2 — калибровка по 9 точкам экрана, точность ≥85%
+  ФТ-3 — контрастная экранная клавиатура, dwell-time 0,6–2,0 с
+         со шкалой удержания и защитой от ложных нажатий
+  ФТ-10 (частично) — кнопка «Пауза»
+
+Запуск:
+    python app.py                 # обычный запуск
+    python app.py --camera 1      # другая камера
+    python app.py --recalibrate   # принудительная перекалибровка
+    python app.py --keys          # сразу клавиатура (для отладки)
+    python app.py --no-camera     # без камеры (проверка интерфейса)
+"""
+
+from __future__ import annotations
+
+import argparse
+import math
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+from PyQt6.QtCore import QPoint, Qt, QTimer, QThread, pyqtSignal
+from PyQt6.QtGui import QColor, QFont, QImage, QPainter, QPen, QPixmap
+from PyQt6.QtWidgets import (
+    QApplication,
+    QLabel,
+    QMainWindow,
+    QMessageBox,
+    QVBoxLayout,
+    QWidget,
+)
+
+from app_config import Config, load_config, save_config
+from gaze import EMASmoother, FaceTracker, extract_eye_features
+from gaze.calibration import GazeCalibrator
+from keyboard_widget import KeyboardWidget
+
+ROOT = Path(__file__).resolve().parent
+CONFIG_PATH = ROOT / "config.json"
+CAL_PATH = ROOT / "calibration.json"
+
+# Точки калибровки: 9 штук, порядок (центр → углы → середины сторон)
+_MARGIN = 0.12
+_XS = [_MARGIN, 0.5, 1.0 - _MARGIN]
+_YS = [_MARGIN, 0.5, 1.0 - _MARGIN]
+CAL_ORDER = [  # (col, row) индексы в сетке 3×3
+    (1, 1), (0, 0), (2, 0), (0, 2), (2, 2), (1, 0), (1, 2), (0, 1), (2, 1),
+]
+
+# Ключи, доступные в режиме «Пауза» (ФТ-10)
+PAUSE_ALLOWED = {"pause", "recalib"}
+
+
+# =============================================================================
+# Поток камеры (ФТ-1)
+# =============================================================================
+class GazeWorker(QThread):
+    """Читает камеру, считает признаки взгляда и отдаёт их в GUI."""
+
+    features_ready = pyqtSignal(float, float, float, float, float)  # h, v, ear, nh, nv
+    frame_ready = pyqtSignal(object)                   # аннотированный кадр (np)
+    face_lost = pyqtSignal()
+    failed = pyqtSignal(str)
+
+    def __init__(self, cfg: Config, parent=None) -> None:
+        super().__init__(parent)
+        self.cfg = cfg
+        self._stop = False
+
+    def stop(self) -> None:
+        self._stop = True
+
+    def run(self) -> None:
+        import cv2
+
+        cap = cv2.VideoCapture(self.cfg.camera)
+        if not cap.isOpened():
+            self.failed.emit(
+                f"Камера #{self.cfg.camera} не открылась.\n"
+                "Попробуйте: python app.py --camera 1"
+            )
+            return
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.cfg.face_width)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.cfg.face_height)
+
+        try:
+            tracker = FaceTracker(running_mode="video")
+        except FileNotFoundError as e:
+            self.failed.emit(str(e))
+            cap.release()
+            return
+
+        t0 = time.perf_counter()
+        while not self._stop:
+            ok, frame = cap.read()
+            if not ok:
+                self.failed.emit("Камера перестала отдавать кадры.")
+                break
+            if self.cfg.mirror:
+                frame = cv2.flip(frame, 1)
+            ts_ms = int((time.perf_counter() - t0) * 1000)
+
+            landmarks = tracker.process(frame, timestamp_ms=ts_ms)
+            if landmarks is None:
+                self.face_lost.emit()
+                continue
+
+            feats = extract_eye_features(landmarks, frame.shape)
+            if feats is None:
+                self.face_lost.emit()
+                continue
+
+            self.features_ready.emit(feats.h_ratio, feats.v_ratio, feats.ear,
+                                     feats.nose_norm[0], feats.nose_norm[1])
+
+            # Лёгкая аннотация для углового превью
+            h, w = frame.shape[:2]
+            for i in (468, 473):  # центры радужек
+                cv2.circle(frame,
+                           (int(landmarks[i].x * w), int(landmarks[i].y * h)),
+                           6, (0, 140, 255), 2, cv2.LINE_AA)
+            for i in (33, 133, 362, 263):  # уголки глаз
+                cv2.circle(frame,
+                           (int(landmarks[i].x * w), int(landmarks[i].y * h)),
+                           2, (0, 220, 120), -1, cv2.LINE_AA)
+            scale = 320.0 / w
+            preview = cv2.resize(frame, (320, max(1, int(h * scale))))
+            self.frame_ready.emit(preview)
+
+        tracker.release()
+        cap.release()
+
+
+# =============================================================================
+# Оверлей: курсор взгляда + подсказки (рисуется поверх всего)
+# =============================================================================
+class CursorOverlay(QWidget):
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._pos: tuple[float, float] | None = None
+        self._hint: str = ""
+        self._paused = False
+
+    def set_cursor(self, pos: tuple[float, float] | None) -> None:
+        if pos != self._pos:
+            self._pos = pos
+            self.update()
+
+    def set_hint(self, text: str) -> None:
+        if text != self._hint:
+            self._hint = text
+            self.update()
+
+    def set_paused(self, paused: bool) -> None:
+        if paused != self._paused:
+            self._paused = paused
+            self.update()
+
+    def paintEvent(self, _ev) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        if self._pos is not None:
+            x, y = self._pos
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(255, 213, 79, 45))
+            p.drawEllipse(int(x) - 26, int(y) - 26, 52, 52)
+            color = QColor(255, 82, 82) if self._paused else QColor(255, 213, 79)
+            p.setPen(QPen(color, 3))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawEllipse(int(x) - 14, int(y) - 14, 28, 28)
+            p.drawPoint(int(x), int(y))
+
+        if self._hint:
+            p.setPen(QColor(255, 90, 90))
+            f = QFont("Segoe UI", 20)
+            f.setBold(True)
+            p.setFont(f)
+            p.drawText(self.rect().adjusted(20, 0, -20, -80),
+                       Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignBottom,
+                       self._hint)
+
+        if self._paused:
+            p.setPen(QColor(255, 152, 0))
+            f = QFont("Segoe UI", 26)
+            f.setBold(True)
+            p.setFont(f)
+            p.drawText(self.rect().adjusted(0, 16, 0, 0),
+                       Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop,
+                       "ПАУЗА — ввод приостановлен")
+
+
+# =============================================================================
+# Виджет калибровки (ФТ-2)
+# =============================================================================
+class CalibWidget(QWidget):
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.target: tuple[float, float] | None = None
+        self.title = ""
+        self.subtitle = ""
+        self._phase = 0.0  # фаза пульсации
+
+    def set_target(self, pos: tuple[float, float] | None) -> None:
+        if pos != self.target:
+            self.target = pos
+            self.update()
+
+    def set_text(self, title: str, subtitle: str = "") -> None:
+        if (title, subtitle) != (self.title, self.subtitle):
+            self.title, self.subtitle = title, subtitle
+            self.update()
+
+    def tick(self, dt_ms: int) -> None:
+        self._phase = (self._phase + dt_ms / 300.0) % 1.0
+        if self.target is not None:
+            self.update()
+
+    def paintEvent(self, _ev) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.fillRect(self.rect(), QColor("#0b0b10"))
+
+        p.setPen(QColor("#e8e8f0"))
+        f = QFont("Segoe UI", 22)
+        f.setBold(True)
+        p.setFont(f)
+        p.drawText(self.rect().adjusted(0, 30, 0, 0),
+                   Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop,
+                   self.title)
+        if self.subtitle:
+            p.setPen(QColor("#9a9aa8"))
+            p.setFont(QFont("Segoe UI", 14))
+            p.drawText(self.rect().adjusted(0, 70, 0, 0),
+                       Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop,
+                       self.subtitle)
+
+        if self.target is not None:
+            x, y = self.target
+            pulse = int(6 * (0.5 + 0.5 * math.sin(self._phase * 2 * math.pi)))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(255, 82, 82, 60))
+            p.drawEllipse(int(x) - 30 - pulse, int(y) - 30 - pulse,
+                          60 + 2 * pulse, 60 + 2 * pulse)
+            p.setBrush(QColor("#ff5252"))
+            p.drawEllipse(int(x) - 16, int(y) - 16, 32, 32)
+            p.setBrush(QColor("#ffffff"))
+            p.drawEllipse(int(x) - 5, int(y) - 5, 10, 10)
+
+
+# =============================================================================
+# Главное окно
+# =============================================================================
+class AppWindow(QMainWindow):
+    def __init__(self, cfg: Config, force_calib: bool = False,
+                 open_keys: bool = False, no_camera: bool = False) -> None:
+        super().__init__()
+        self.cfg = cfg
+        self.setWindowTitle("АААМоиГлаза — ввод текста взглядом")
+
+        # --- Состояние ---
+        self.smoother = EMASmoother(alpha=cfg.alpha)
+        self.calibrator: GazeCalibrator | None = None
+        self.raw: tuple[float, ...] | None = None       # h, v, ear, nh, nv
+        self.smooth: tuple[float, ...] | None = None
+        self.state = "calib"            # calib | keys
+        self.paused = False
+        self.upper = False
+        self.text = ""
+        self.face_missing_since: float | None = None
+        self._status_msg = ""
+        self._status_msg_until = 0.0
+
+        # Калибровка: тайминги фаз (мс)
+        self.cal_phase = "intro"            # intro | acquire | collect | report
+        self.cal_stage = "fit"              # fit — сбор; val — проверка
+        self.cal_timer_ms = 0
+        self.cal_index = 0
+        self.cal_tries = 0
+        self._val_cur: list[tuple[float, ...]] = []
+        # [(сырые сэмплы, sx, sy)]: нужны для слияния в модель и диагностики
+        self._val_buf: list[tuple[list[tuple[float, ...]], float, float]] = []
+
+        # Dwell (ФТ-3)
+        self.dwell_key: str | None = None
+        self.dwell_t0 = 0.0
+        self.cooldown_t0 = 0.0
+
+        # Счётчики
+        self._fps_count = 0
+        self._fps_last = time.perf_counter()
+        self.fps = 0.0
+        self._last_tick = time.perf_counter()
+
+        # --- Центральный виджет ---
+        central = QWidget()
+        self.setCentralWidget(central)
+        vbox = QVBoxLayout(central)
+        vbox.setContentsMargins(0, 0, 0, 0)
+        vbox.setSpacing(0)
+
+        # Текстовый дисплей (набранный текст)
+        self.text_label = QLabel("")
+        self.text_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self.text_label.setWordWrap(True)
+        self.text_label.setFont(QFont("Segoe UI", 26))
+        self.text_label.setStyleSheet(
+            "background:#14141b; color:#f5f5fa; padding:14px 20px;"
+            "border-bottom:2px solid #2c2c3a;"
+        )
+        self.text_label.setMinimumHeight(96)
+        self.text_label.setMaximumHeight(200)
+        vbox.addWidget(self.text_label)
+
+        # Страницы: калибровка / клавиатура
+        self.stack = QWidget()
+        self.stack_layout = QVBoxLayout(self.stack)
+        self.stack_layout.setContentsMargins(0, 0, 0, 0)
+        vbox.addWidget(self.stack, 1)
+
+        self.calib_widget = CalibWidget()
+        self.keyboard = KeyboardWidget()
+        self.stack_layout.addWidget(self.calib_widget)
+        self.stack_layout.addWidget(self.keyboard)
+        self.keyboard.hide()
+
+        # Строка состояния
+        self.status = QLabel("запуск…")
+        self.status.setStyleSheet(
+            "background:#101016; color:#8f8fa8; padding:6px 14px;"
+            "border-top:1px solid #2c2c3a; font-size:14px;"
+        )
+        self.status.setMinimumHeight(32)
+        vbox.addWidget(self.status)
+
+        # Оверлей поверх всего (курсор взгляда)
+        self.overlay = CursorOverlay(central)
+
+        # Превью камеры (правый верхний угол)
+        self.preview = QLabel(central)
+        self.preview.setFixedSize(240, 160)
+        self.preview.setStyleSheet(
+            "background:#000; border:2px solid #3a3a4a; border-radius:6px;"
+        )
+        self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.preview.setText("камера")
+        self.preview.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+        # --- Камера ---
+        self.worker: GazeWorker | None = None
+        if not no_camera:
+            self.worker = GazeWorker(cfg)
+            self.worker.features_ready.connect(self.on_features)
+            self.worker.frame_ready.connect(self.on_frame)
+            self.worker.face_lost.connect(self.on_face_lost)
+            self.worker.failed.connect(self.on_worker_failed)
+            self.worker.start()
+
+        # --- Выбор страницы ---
+        if open_keys:
+            self.calibrator = GazeCalibrator.load(CAL_PATH)
+            self.goto_keys()
+        elif not force_calib:
+            loaded = GazeCalibrator.load(CAL_PATH)
+            # Старый формат (v1, полином без nh/nv) отбрасываем — нужна новая калибровка
+            if loaded is not None and loaded.is_trained and loaded.format_version >= 2:
+                self.calibrator = loaded
+                self.goto_keys()
+            else:
+                self.goto_calib()
+        else:
+            self.goto_calib()
+
+        # --- Таймер GUI (~30 Гц) ---
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.tick)
+        self.timer.start(33)
+
+        self.showFullScreen()
+
+    # ------------------------------------------------------------------ UI ---
+    def _sync_overlay(self) -> None:
+        """Геометрия оверлея и превью = геометрия окна (вызывать после show/resize)."""
+        w, h = self.width(), self.height()
+        if w <= 0 or h <= 0:
+            return
+        self.overlay.setGeometry(0, 0, w, h)
+        self.preview.move(w - self.preview.width() - 14, 14)
+        self.overlay.raise_()
+        self.preview.raise_()
+
+    def resizeEvent(self, ev) -> None:
+        super().resizeEvent(ev)
+        self._sync_overlay()
+
+    def showEvent(self, ev) -> None:
+        super().showEvent(ev)
+        QTimer.singleShot(0, self._sync_overlay)
+
+    def keyPressEvent(self, ev) -> None:
+        """ESC — выход из приложения (в fullscreen-окне нет кнопки закрытия)."""
+        if ev.key() == Qt.Key.Key_Escape:
+            self.close()
+        else:
+            super().keyPressEvent(ev)
+
+    # ------------------------------------------------------------ Камера ----
+    def on_features(self, h: float, v: float, ear: float, nh: float, nv: float) -> None:
+        self.raw = (h, v, ear, nh, nv)
+        self.face_missing_since = None
+        self._fps_count += 1
+
+    def on_face_lost(self) -> None:
+        self.raw = None
+        if self.face_missing_since is None:
+            self.face_missing_since = time.perf_counter()
+
+    def on_frame(self, frame) -> None:
+        try:
+            import cv2
+
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            hh, ww, ch = rgb.shape
+            qimg = QImage(rgb.data, ww, hh, ch * ww, QImage.Format.Format_RGB888).copy()
+            self.preview.setPixmap(
+                QPixmap.fromImage(qimg).scaled(
+                    self.preview.size(),
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    def on_worker_failed(self, msg: str) -> None:
+        self.status.setText(f"ОШИБКА: {msg}")
+        QMessageBox.critical(self, "Камера", msg)
+
+    def flash_status(self, msg: str, seconds: float = 2.0) -> None:
+        self._status_msg = msg
+        self._status_msg_until = time.perf_counter() + seconds
+
+    # -------------------------------------------------------- Калибровка ----
+    def goto_calib(self) -> None:
+        self.state = "calib"
+        self.paused = False
+        self.overlay.set_paused(False)
+        self.calib_widget.show()
+        self.keyboard.hide()
+        self.calibrator = GazeCalibrator(1920, 1080)  # реальный размер — при fit
+        self.smoother.reset()
+        self.raw = self.smooth = None
+        self.cal_phase = "intro"          # intro | acquire | collect | report
+        self.cal_stage = "fit"            # fit — сбор9 точек; val — проверка
+        self.cal_timer_ms = 0
+        self.cal_index = 0
+        self.cal_tries = 0
+        self._val_cur: list[tuple[float, ...]] = []   # сэмплы текущей проверочной точки
+        # [(сырые сэмплы, sx, sy)]: сливаются в модель после честной проверки
+        self._val_buf: list[tuple[list[tuple[float, ...]], float, float]] = []
+        self.calib_widget.set_target(None)
+        self.calib_widget.set_text(
+            "Калибровка взгляда (ФТ-2)",
+            "Смотрите строго в центр точки. ГОЛОВА НЕПОДВИЖНА — двигайте только глаза! "
+            "Сначала сбор, потом проверка каждой точки —≈ 55 секунд.",
+        )
+
+    def cal_target_px(self, idx: int) -> tuple[float, float]:
+        """Цель для этапа сбора (9 точек калибровки)."""
+        col, row = CAL_ORDER[idx]
+        return _XS[col] * self.width(), _YS[row] * self.height()
+
+    _QUARTERS = ((0.31, 0.31), (0.69, 0.31), (0.31, 0.69), (0.69, 0.69))
+
+    @property
+    def _val_total(self) -> int:
+        return len(CAL_ORDER) + len(self._QUARTERS)  # 9 + 4 = 13 проверочных точек
+
+    def val_target_px(self, idx: int) -> tuple[float, float]:
+        """Цель для этапа проверки:9 сеточных + 4 промежуточные (проверка интерполяции)."""
+        if idx < len(CAL_ORDER):
+            return self.cal_target_px(idx)
+        fx, fy = self._QUARTERS[idx - len(CAL_ORDER)]
+        return fx * self.width(), fy * self.height()
+
+    def tick_calibration(self, dt_ms: int) -> None:
+        self.cal_timer_ms += dt_ms
+        self.calib_widget.tick(dt_ms)
+
+        val = self.cal_stage == "val"
+        # Тайминги (мс). Обе фазы сбора: 400 успокоение + 400 пропуск — первый
+        # сэмпл через 800 мс после появления точки (иначе в медиану попадает
+        # взгляд «по пути» — баг v2, ошибки до 330 px). Между сбором и проверкой
+        # ОДНОЙ точки — пауза gap со скрытой целью: пользователь заново переводит
+        # взгляд, а разрыв сбор↔проверка = ~1.5 с вместо 30–45 с. Это устраняет
+        # дрейф постуры между фазами — главный источник ошибок прогона 4.
+        settle_ms = 400
+        skip_ms = 400
+        gap_ms = 500
+        collect_ms = 1200 if val else 1600
+
+        if self.cal_phase == "intro":
+            if self.cal_timer_ms >= 3000:
+                self.cal_phase = "acquire"
+                self.cal_timer_ms = 0
+                self._begin_point()
+
+        elif self.cal_phase == "gap":
+            # цель скрыта — взгляд отрывается от точки
+            if self.cal_timer_ms >= gap_ms:
+                self.cal_phase = "acquire"
+                self.cal_timer_ms = 0
+                self._begin_point()
+
+        elif self.cal_phase == "acquire":
+            if self.cal_timer_ms >= settle_ms:
+                self.cal_phase = "collect"
+                self.cal_timer_ms = 0
+                self.smoother.reset()
+                self._val_cur = []
+
+        elif self.cal_phase == "collect":
+            if (self.cal_timer_ms >= skip_ms and self.smooth is not None
+                    and self.calibrator is not None):
+                feat = (self.smooth[0], self.smooth[1], self.smooth[3], self.smooth[4])
+                if val:
+                    self._val_cur.append(feat)
+                else:
+                    self.calibrator.add_sample(*feat)
+            if self.cal_timer_ms >= collect_ms:
+                self._end_current_point()
+
+        # (фаза report — модальное окно, ничего не делаем)
+
+    def _end_current_point(self) -> None:
+        val = self.cal_stage == "val"
+        if val:
+            ok = len(self._val_cur) >= 5
+            if ok:
+                tx, ty = self.val_target_px(self.cal_index)
+                # сырые сэмплы — для слияния в модель и диагностики
+                self._val_buf.append((list(self._val_cur), tx, ty))
+        else:
+            ok = self.calibrator.end_point()  # type: ignore[union-attr]
+
+        if ok:
+            self.cal_tries = 0
+            if not val:
+                # Сбор точки окончен → её же проверка после паузы (gap):
+                # цель скрыта, взгляд отрывается, затем точка появляется снова.
+                self.cal_stage = "val"
+                self.cal_phase = "gap"
+                self.cal_timer_ms = 0
+                self.calib_widget.set_target(None)
+                n = self.cal_index + 1
+                self.calib_widget.set_text(
+                    f"Точка {n} из {len(CAL_ORDER)} — проверка",
+                    "Точка скроется на мгновение — смотрите снова, когда появится.",
+                )
+                return
+            self.cal_index += 1
+            if self.cal_index >= self._val_total:
+                self.finish_calibration()
+                return
+            self.cal_stage = "fit" if self.cal_index < len(CAL_ORDER) else "val"
+            self.cal_phase = "acquire"
+            self.cal_timer_ms = 0
+            self._begin_point()
+        else:
+            # мало сэмплов (лицо пропадало) — повторяем текущий шаг
+            self.cal_tries += 1
+            if self.cal_stage == "fit":
+                head = f"Точка {self.cal_index + 1} из {len(CAL_ORDER)} — сбор"
+            elif self.cal_index < len(CAL_ORDER):
+                head = f"Точка {self.cal_index + 1} из {len(CAL_ORDER)} — проверка"
+            else:
+                q = self.cal_index - len(CAL_ORDER) + 1
+                head = f"Промежуточная {q} из {len(self._QUARTERS)}"
+            self.calib_widget.set_text(
+                f"{head} — повтор",
+                "Лицо не было видно! Посмотрите в камеру.",
+            )
+            self.cal_phase = "acquire"
+            self.cal_timer_ms = 0
+            self._begin_point(keep_text=True)
+
+    def _begin_point(self, keep_text: bool = False) -> None:
+        val = self.cal_stage == "val"
+        if val:
+            idx = min(self.cal_index, self._val_total - 1)
+            target = self.val_target_px(idx)
+        else:
+            idx = min(self.cal_index, len(CAL_ORDER) - 1)
+            target = self.cal_target_px(idx)
+            if self.calibrator is not None:
+                self.calibrator.start_point(*target)
+        self.calib_widget.set_target(target)
+        if not keep_text:
+            if val:
+                if idx < len(CAL_ORDER):
+                    head = f"Точка {idx + 1} из {len(CAL_ORDER)} — проверка"
+                else:
+                    head = (
+                        f"Промежуточная точка {idx - len(CAL_ORDER) + 1} "
+                        f"из {len(self._QUARTERS)}"
+                    )
+                self.calib_widget.set_text(head, "Смотрите в центр красной точки.")
+            else:
+                self.calib_widget.set_text(
+                    f"Точка {idx + 1} из {len(CAL_ORDER)} — сбор",
+                    "Смотрите в центр красной точки.",
+                )
+
+    def finish_calibration(self) -> None:
+        """Обучение на сборе → честная проверка на свежих сэмплах → слияние
+        проверочных якорей в модель → отчёт (ФТ-2: ≥85% по9 точкам)."""
+        self.cal_phase = "report"
+        self.calib_widget.set_target(None)
+        assert self.calibrator is not None
+        self.calibrator.set_screen(self.width() or 1920, self.height() or 1080)
+        try:
+            self.calibrator.fit()
+        except ValueError as e:
+            QMessageBox.warning(self, "Калибровка", f"Не удалось обучить модель: {e}")
+            self.goto_calib()
+            return
+        # Гейт считается ДО слияния: модель по обучению на сборе предсказывает
+        # медианы свежих сэмплов проверки — честная оценка (не по точкам
+        # обучения). Норма ТЗ (≥85%) — по9 точкам; 4 промежуточные — отдельная
+        # диагностика интерполяции.
+        def _median(item: tuple[list[tuple[float, ...]], float, float]):
+            samples, sx, sy = item
+            med = tuple(float(x) for x in np.median(np.asarray(samples), axis=0))
+            return med, sx, sy
+
+        raw = self._val_buf
+        grid_pairs = [_median(it) for it in raw[: len(CAL_ORDER)]]
+        quart_pairs = [_median(it) for it in raw[len(CAL_ORDER):]]
+        if not grid_pairs:
+            QMessageBox.warning(self, "Калибровка", "Нет данных проверки.")
+            self.goto_calib()
+            return
+        stats = self.calibrator.evaluate_validation(grid_pairs)
+        qs = None
+        if quart_pairs:
+            qs = self.calibrator.evaluate_validation(quart_pairs)
+        # Уточнение: сливаем сэмплы проверки в модель — опорные якоря становятся
+        # свежее (та же поза, что при использовании сразу после калибровки).
+        self.calibrator.merge_val_points(raw)
+        self.calibrator.stats = stats
+        self.calibrator.save(CAL_PATH)
+
+        text = stats.as_text()
+        if qs is not None:
+            q_hits = round(qs.loo_hit_rate * len(quart_pairs))
+            text += (
+                f"\nПромежуточные точки (диагностика интерполяции, до уточнения): "
+                f"{q_hits} из {len(quart_pairs)}, средняя ошибка {qs.mean_err_px:.0f} px"
+            )
+        text += f"\nМодель уточнена данными проверки: +{len(raw)} якорей."
+
+        # Отчёт о точности (ФТ-2: ≥85% по9 точкам)
+        box = QMessageBox(self)
+        box.setWindowTitle("Калибровка завершена")
+        pct = 100 * stats.loo_hit_rate
+        if pct >= 85:
+            icon, verdict = QMessageBox.Icon.Information, "Точность в норме ТЗ ✓"
+        else:
+            icon, verdict = QMessageBox.Icon.Warning, "Точность ниже 85% — стоит повторить"
+        box.setIcon(icon)
+        box.setText(f"{verdict}\n\n{text}")
+        btn_repeat = box.addButton("Повторить", QMessageBox.ButtonRole.RejectRole)
+        btn_ok = box.addButton("Перейти к клавиатуре", QMessageBox.ButtonRole.AcceptRole)
+        box.setDefaultButton(btn_ok)  # type: ignore[arg-type]
+        box.exec()
+        if box.clickedButton() is btn_repeat:
+            self.goto_calib()
+        else:
+            self.goto_keys()
+
+    # ------------------------------------------------------------ Клавиатура
+    def goto_keys(self) -> None:
+        self.state = "keys"
+        self.calib_widget.hide()
+        self.keyboard.show()
+        self.keyboard.set_paused(self.paused)
+
+    def _has_calibration(self) -> bool:
+        return self.calibrator is not None and self.calibrator.is_trained
+
+    def on_key(self, key_id: str) -> None:
+        """Срабатывание клавиши (dwell-шкала заполнена)."""
+        self.keyboard.flash(key_id)
+
+        if key_id.startswith("ch:"):
+            ch = key_id[3:]
+            if self.upper and ch.isalpha():
+                ch = ch.upper()
+            self.text += ch
+        elif key_id == "space":
+            self.text += " "
+        elif key_id == "back":
+            self.text = self.text[:-1]
+        elif key_id == "enter":
+            self.text += "\n"
+        elif key_id == "reg":
+            self.upper = not self.upper
+            self.keyboard.set_upper(self.upper)
+        elif key_id == "copy":
+            QApplication.clipboard().setText(self.text)
+            self.flash_status("Скопировано в буфер обмена ✓")
+        elif key_id == "clear":
+            self.text = ""
+        elif key_id == "pause":
+            self.paused = not self.paused
+            self.keyboard.set_paused(self.paused)
+            self.overlay.set_paused(self.paused)
+            self.smoother.reset()
+            self._reset_dwell()
+        elif key_id == "recalib":
+            self.goto_calib()
+        elif key_id == "dwell-":
+            self.cfg.dwell_ms = max(600, self.cfg.dwell_ms - 100)
+            save_config(self.cfg, CONFIG_PATH)
+            self.flash_status(f"Удержание: {self.cfg.dwell_ms / 1000:.1f} с")
+        elif key_id == "dwell+":
+            self.cfg.dwell_ms = min(2000, self.cfg.dwell_ms + 100)
+            save_config(self.cfg, CONFIG_PATH)
+            self.flash_status(f"Удержание: {self.cfg.dwell_ms / 1000:.1f} с")
+
+        self.text_label.setText(self.text if self.text else "")
+
+    def _reset_dwell(self) -> None:
+        self.dwell_key = None
+        self.dwell_t0 = 0.0
+        self.keyboard.set_progress(None, 0.0)
+
+    def tick_dwell(self, pos: tuple[float, float], now_ms: float) -> None:
+        """Логика удержания взгляда (ФТ-3) + пауза (ФТ-10)."""
+        gpos = self.overlay.mapToGlobal(QPoint(int(pos[0]), int(pos[1])))
+        key = self.keyboard.key_at(gpos)
+
+        # Пауза: ввод заблокирован, доступны только «Пауза» и «Калибровка»
+        if self.paused and key not in PAUSE_ALLOWED:
+            self._reset_dwell()
+            return
+
+        if now_ms < self.cooldown_t0:
+            self._reset_dwell()
+            return
+
+        if key is None or key != self.dwell_key:
+            # (в том числе ушли с клавиши — шкала сбрасывается)
+            self.dwell_key = key
+            self.dwell_t0 = now_ms
+            self.keyboard.set_progress(None, 0.0)
+            return
+
+        frac = (now_ms - self.dwell_t0) / max(self.cfg.dwell_ms, 1)
+        if frac >= 1.0:
+            self.on_key(key)
+            self.cooldown_t0 = now_ms + 350      # защита от двойных срабатываний
+            self._reset_dwell()
+        else:
+            self.keyboard.set_progress(key, frac)
+
+    # ------------------------------------------------------------- Главный --
+    def tick(self) -> None:
+        now = time.perf_counter()
+        dt_ms = int((now - self._last_tick) * 1000)
+        self._last_tick = now
+        dt_ms = max(1, min(dt_ms, 200))
+        now_ms = now * 1000.0
+
+        # FPS раз в секунду
+        if now - self._fps_last >= 1.0:
+            self.fps = self._fps_count / (now - self._fps_last)
+            self._fps_count = 0
+            self._fps_last = now
+
+        # Сглаживание
+        if self.raw is not None:
+            self.smooth = self.smoother.update(*self.raw)
+        else:
+            self.smooth = None
+
+        # Подсказки (одна строка, приоритет сверху вниз)
+        hint = ""
+        if self.face_missing_since and now - self.face_missing_since > 0.6:
+            hint = "ЛИЦО НЕ НАЙДЕНО — посмотрите в камеру"
+        elif self.state == "keys" and not self._has_calibration():
+            hint = "НЕТ КАЛИБРОВКИ — взглядите на «Калибровка»"
+        elif self.raw is None and self.worker is None:
+            hint = "Камера отключена (--no-camera)"
+        self.overlay.set_hint(hint)
+
+        # Курсор взгляда (только на экране клавиатуры)
+        pos: tuple[float, float] | None = None
+        if self.smooth is not None and self._has_calibration():
+            pos = self.calibrator.predict(  # type: ignore[union-attr]
+                self.smooth[0], self.smooth[1], self.smooth[3], self.smooth[4]
+            )
+        self.overlay.set_cursor(pos if self.state == "keys" else None)
+
+        if self.state == "calib":
+            self.tick_calibration(dt_ms)
+        else:
+            self.keyboard.tick(dt_ms)
+            if pos is not None:
+                self.tick_dwell(pos, now_ms)
+            else:
+                self._reset_dwell()
+
+        # Строкa состояния
+        now_c = time.perf_counter()
+        if now_c < self._status_msg_until and self._status_msg:
+            msg = self._status_msg
+        else:
+            if self.smooth is not None:
+                hv = f"h={self.smooth[0]:.2f} v={self.smooth[1]:.2f} EAR={self.smooth[2]:.2f}"
+            else:
+                hv = "нет лица"
+            mode = "ПАУЗА" if self.paused else "ввод"
+            cal = "калибровка ✓" if self._has_calibration() else "калибровки НЕТ"
+            msg = (f"FPS {self.fps:4.1f} | {hv} | {cal} | "
+                   f"удерж {self.cfg.dwell_ms / 1000:.1f} с | {mode}")
+        self.status.setText(msg)
+
+    # ------------------------------------------------------------- Закрытие --
+    def closeEvent(self, ev) -> None:
+        if self.worker is not None:
+            self.worker.stop()
+            self.worker.wait(2000)
+        save_config(self.cfg, CONFIG_PATH)
+        super().closeEvent(ev)
+
+
+# =============================================================================
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="«АААМоиГлаза» — приложение (ФТ-1..3)")
+    p.add_argument("--camera", type=int, default=None, help="индекс камеры")
+    p.add_argument("--recalibrate", action="store_true", help="принудительная калибровка")
+    p.add_argument("--keys", action="store_true", help="сразу клавиатура (отладка)")
+    p.add_argument("--no-camera", action="store_true", help="без камеры (отладка интерфейса)")
+    return p.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    cfg = load_config(CONFIG_PATH)
+    if args.camera is not None:
+        cfg.camera = args.camera
+
+    app = QApplication(sys.argv)
+    app.setStyle("Fusion")
+    win = AppWindow(
+        cfg,
+        force_calib=args.recalibrate,
+        open_keys=args.keys,
+        no_camera=args.no_camera,
+    )
+    win.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
