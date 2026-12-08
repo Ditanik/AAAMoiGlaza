@@ -42,7 +42,9 @@ import numpy as np
 
 def _find_model() -> Optional[Path]:
     here = Path(__file__).resolve().parent
-    for cand in (here.parent / "models" / "face_landmarker.task",
+    # в репо код лежит в aaaglaza/, модель — в aaaglaza/models/; lab/ — в корне
+    for cand in (here.parent / "aaaglaza" / "models" / "face_landmarker.task",
+                 here.parent / "models" / "face_landmarker.task",
                  here / "models" / "face_landmarker.task"):
         if cand.exists():
             return cand
