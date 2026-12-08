@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>WebGazer — клавиатура взглядом (лаборатория)</title>
+<style>
+  :root { --bg:#16161d; --key:#26262f; --key2:#2b2b38; --fg:#f2f2f5;
+          --acc:#ffd54f; --ok:#4caf50; }
+  html,body { margin:0; height:100%; background:var(--bg); color:var(--fg);
+              font-family:"Segoe UI",sans-serif; overflow:hidden; }
+  #bar { display:flex; gap:10px; align-items:center; padding:8px 12px; background:#1d1d26; }
+  #bar button { background:#2b2b38; color:var(--fg); border:1px solid #4a4a5a;
+                border-radius:8px; padding:6px 14px; font-size:15px; cursor:pointer; }
+  #status { font-size:14px; color:#9fa8b2; flex:1; }
+  #text { width:calc(100% - 24px); height:64px; margin:8px 12px; box-sizing:border-box;
+          background:#101016; color:var(--fg); border:1px solid #3a3a48;
+          border-radius:10px; font-size:26px; padding:8px 12px; resize:none; }
+  #kb { display:flex; flex-direction:column; gap:8px; padding:0 12px 12px; height:calc(100% - 150px); }
+  .krow { display:flex; gap:8px; flex:1; min-height:52px; }
+  .key { position:relative; flex:1; background:var(--key); border:1px solid #4a4a5a;
+         border-radius:10px; display:flex; align-items:center; justify-content:center;
+         font-size:26px; font-weight:600; user-select:none; overflow:hidden; }
+  .key.svc { background:var(--key2); font-size:17px; }
+  .key .fill { position:absolute; left:0; top:0; bottom:0; width:0%;
+               background:rgba(46,204,113,.45); }
+  .key span { position:relative; }
+  #cursor { position:fixed; width:44px; height:44px; border:3px solid var(--acc);
+            border-radius:50%; margin:-22px 0 0 -22px; pointer-events:none;
+            z-index:50; display:none; }
+  #calib { position:fixed; inset:0; background:rgba(10,10,14,.93); z-index:100; display:none; }
+  .dot { position:absolute; width:44px; height:44px; margin:-22px 0 0 -22px;
+         border-radius:50%; background:#e53935; border:none; cursor:pointer; }
+  .dot.done { background:var(--ok); }
+  #calmsg { position:absolute; top:12px; width:100%; text-align:center; font-size:20px; }
+</style>
+</head>
+<body>
+<div id="bar">
+  <button id="btnCal">Калибровка</button>
+  <button id="btnPause">Пауза</button>
+  <span id="status">загрузка WebGazer…</span>
+</div>
+<textarea id="text" readonly placeholder="Набранный текст…"></textarea>
+<div id="kb"></div>
+<div id="cursor"></div>
+<div id="calib"><div id="calmsg">Смотрите в точку и кликайте по ней мышью</div></div>
+<script src="vendor/webgazer.js"></script>
+<script>
+"use strict";
+// --- раскладка -----------------------------------------------------------
+const LETTERS = [
+  ["й","ц","у","к","е","н","г","ш","щ","з","х","ъ"],
+  ["ф","ы","в","а","п","р","о","л","д","ж","э"],
+  ["я","ч","с","м","и","т","ь","б","ю","ё"]
+];
+const DIGITS = [
+  ["1","2","3","4","5","6","7","8","9","0","-","="],
+  [".",",","!","?",":",";","(",")","'","/","+"],
+  ["@","#","%","&","*","_","<",">","[","]","="]
+];
+const ROWS = [
+  LETTERS[0], LETTERS[1], LETTERS[2],
+  [["digits","123","svc"],["1"],["2"],["3"],["4"],["5"],["6"],["7"],["8"],["9"],["0"],["back","⌫","svc"]],
+  [["upper","⇧","svc"],["space","ПРОБЕЛ","svc",5],["comma",","],["dot","."],
+   ["copy","КОПИРОВАТЬ","svc",2],["clear","ОЧИСТИТЬ","svc",2]]
+];
+const kb = document.getElementById("kb");
+const keyEls = {};
+let upperCase = false, digitLayer = false;
+ROWS.forEach((rowDef, ri) => {
+  const row = document.createElement("div"); row.className = "krow";
+  rowDef.forEach((def, ci) => {
+    let id, label, kind = "char", grow = 1;
+    if (Array.isArray(def)) { id = def[0]; label = def[1]; kind = def[2]; grow = def[3] || 1; }
+    else { id = label = def; }
+    const k = document.createElement("div");
+    k.className = "key" + (kind === "svc" ? " svc" : "");
+    k.dataset.id = id; k.style.flexGrow = grow;
+    if (ri < 3) { k.dataset.ri = ri; k.dataset.ci = ci; }
+    const fill = document.createElement("div"); fill.className = "fill";
+    const span = document.createElement("span"); span.textContent = label;
+    k.appendChild(fill); k.appendChild(span);
+    k.onclick = () => press(k);   // мышь — для удобного сравнения
+    row.appendChild(k); keyEls[id] = k;
+  });
+  kb.appendChild(row);
+});
+function relabel() {
+  const src = digitLayer ? DIGITS : LETTERS;
+  LETTERS.forEach((row, ri) => row.forEach((id, ci) => {
+    const el = keyEls[id]; if (!el) return;
+    const base = src[ri][ci]; if (base == null) return;
+    el.querySelector("span").textContent =
+      (upperCase && !digitLayer) ? base.toUpperCase() : base;
+  }));
+}
+// --- состояние набора, dwell ---------------------------------------------
+const statusEl = document.getElementById("status");
+const textEl = document.getElementById("text");
+const cursor = document.getElementById("cursor");
+const calibEl = document.getElementById("calib");
+const calmsg = document.getElementById("calmsg");
+const DWELL_MS = 900;
+let dwellKey = null, dwellT = 0, lastT = performance.now();
+let paused = false, lastGaze = null, webgazerOk = false;
+
+function press(el) {
+  const id = el.dataset.id;
+  const ch = el.querySelector("span").textContent;
+  if (id === "space") textEl.value += " ";
+  else if (id === "back") textEl.value = textEl.value.slice(0, -1);
+  else if (id === "clear") textEl.value = "";
+  else if (id === "copy") { if (navigator.clipboard) navigator.clipboard.writeText(textEl.value); }
+  else if (id === "upper") { upperCase = !upperCase; digitLayer = false; relabel(); }
+  else if (id === "digits") { digitLayer = !digitLayer; relabel(); }
+  else if (!el.classList.contains("svc")) textEl.value += ch;
+  el.style.background = "#4caf50";
+  setTimeout(() => { el.style.background = ""; }, 160);
+}
+function setFill(key, p) { key.querySelector(".fill").style.width = (p * 100) + "%"; }
+function loop(now) {
+  const dt = Math.min(100, now - lastT); lastT = now;
+  const calibOpen = calibEl.style.display === "block";
+  if (lastGaze && !paused && !calibOpen) {
+    cursor.style.display = "block";
+    cursor.style.left = lastGaze.x + "px";
+    cursor.style.top = lastGaze.y + "px";
+    const el = document.elementFromPoint(lastGaze.x, lastGaze.y);
+    const key = el ? el.closest(".key") : null;
+    if (key !== dwellKey) {
+      if (dwellKey) setFill(dwellKey, 0);
+      dwellKey = key; dwellT = 0;
+    }
+    if (key) {
+      dwellT += dt;
+      setFill(key, Math.min(1, dwellT / DWELL_MS));
+      if (dwellT >= DWELL_MS) { dwellT = 0; press(key); setFill(key, 0); }
+    }
+  } else if (dwellKey) { setFill(dwellKey, 0); dwellKey = null; }
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+// --- калибровка: 9 точек, клик по каждой ---------------------------------
+const CAL_PTS = [[.5,.1],[.15,.5],[.85,.5],[.5,.85],[.1,.1],[.9,.1],[.1,.9],[.9,.9],[.5,.5]];
+let calIdx = 0;
+function showCalib() {
+  calIdx = 0;
+  calibEl.style.display = "block";
+  calibEl.querySelectorAll(".dot").forEach(d => d.remove());
+  calmsg.textContent = "Смотрите в точку и кликайте по ней мышью (точка 1 из " + CAL_PTS.length + ")";
+  CAL_PTS.forEach(([nx, ny]) => {
+    const b = document.createElement("button");
+    b.className = "dot";
+    b.style.left = (nx * innerWidth) + "px";
+    b.style.top = (ny * innerHeight) + "px";
+    b.onclick = () => {
+      if (webgazerOk) webgazer.recordScreenPosition(b.offsetLeft, b.offsetTop, "click");
+      b.classList.add("done"); b.disabled = true;
+      calIdx++;
+      calmsg.textContent = "Точка " + calIdx + " из " + CAL_PTS.length;
+      if (calIdx >= CAL_PTS.length) setTimeout(hideCalib, 350);
+    };
+    calibEl.appendChild(b);
+  });
+}
+function hideCalib() {
+  calibEl.style.display = "none";
+  statusEl.textContent = "Калибровка завершена — водите взглядом по клавишам";
+}
+document.getElementById("btnCal").onclick = () => {
+  if (webgazerOk) webgazer.clearData();
+  showCalib();
+};
+document.getElementById("btnPause").onclick = (e) => {
+  paused = !paused;
+  e.target.textContent = paused ? "Продолжить" : "Пауза";
+  if (webgazerOk) { if (paused) webgazer.pause(); else webgazer.resume(); }
+};
+
+// --- запуск webgazer -------------------------------------------------------
+window.addEventListener("load", () => {
+  if (typeof webgazer === "undefined") {
+    statusEl.textContent = "ОШИБКА: vendor/webgazer.js не загрузился";
+    return;
+  }
+  webgazer.setGazeListener((data) => {
+    if (data && data.x != null && isFinite(data.x)) lastGaze = { x: data.x, y: data.y };
+  });
+  let p = null;
+  try {
+    p = webgazer.begin();
+    try { webgazer.showVideoPreview(false); } catch (e) {}
+    try { webgazer.showPredictionPoints(false); } catch (e) {}
+  } catch (e) {
+    statusEl.textContent = "Ошибка запуска WebGazer: " + e.message;
+    return;
+  }
+  const okFn = () => {
+    webgazerOk = true;
+    statusEl.textContent = "WebGazer работает. Пройдите калибровку (кликайте точки, глядя в них).";
+    showCalib();
+  };
+  const errFn = (e) => {
+    statusEl.textContent = "Модель не загрузилась (нужен интернет): " + (e && e.message ? e.message : e);
+  };
+  if (p && typeof p.then === "function") { p.then(okFn).catch(errFn); } else { okFn(); }
+});
+</script>
+</body>
+</html>
