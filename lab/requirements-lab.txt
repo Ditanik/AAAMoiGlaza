@@ -1,0 +1,3 @@
+# Зависимости лаборатории (lab/gaze_keyboard_lab.py).
+# Базовые уже есть в requirements.txt корня репо: mediapipe, opencv-python, numpy, PyQt6.
+eyeGestures>=4.0
