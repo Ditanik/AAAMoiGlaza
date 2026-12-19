@@ -8,6 +8,7 @@
 | [01-personal](iterations/01-personal) | Текущая версия с автоматическим выбором камеры и персонализацией | `python iterations/01-personal/launch.py` |
 | [02-grouped](iterations/02-grouped) | План двухуровневой раскладки | Пока без запуска |
 | [03-firefly](iterations/03-firefly) | Светлячок, проверка в разных позах и двухуровневая клавиатура | `python iterations/03-firefly/firefly.py` |
+| [04-focus](iterations/04-focus) | Три раунда, стрелки и живой прогноз между раундами | `python iterations/04-focus/firefly.py` |
 
 Держи настройки и результаты калибровки в папке своей версии. Запускай по одной версии на камеру. В legacy/nested-copy сохранён старый дубликат из исходного репозитория.
 
