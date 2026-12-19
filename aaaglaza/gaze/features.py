@@ -59,6 +59,11 @@ class EyeFeatures:
     eye_centers_px: tuple[tuple[float, float], tuple[float, float]]  # центры глаз (для отрисовки)
     nose_norm: tuple[float, float] = (0.5, 0.5)  # кончик носа, норм. коорд. кадра (компенсация головы)
     face_found: bool = True
+    # v3: поза головы из матрицы трансформации (yaw/pitch в радианах,
+    # позиция головы (tx, ty, tz) в единицах MediaPipe ~ см)
+    head_yaw: float = 0.0
+    head_pitch: float = 0.0
+    head_pos: tuple[float, float, float] = (0.0, 0.0, 0.0)
 
 
 def _px(landmark, w: int, h: int) -> tuple[float, float]:
@@ -107,11 +112,15 @@ def _ear(landmarks: Sequence, pairs, horiz, w: int, h: int) -> float:
     return float(np.sum(verts) / (len(pairs) * width))
 
 
-def extract_eye_features(landmarks: Sequence, frame_shape: tuple[int, ...]) -> Optional[EyeFeatures]:
+def extract_eye_features(
+    landmarks: Sequence, frame_shape: tuple[int, ...],
+    pose: Optional[tuple] = None,
+) -> Optional[EyeFeatures]:
     """Извлекает признаки глаз из landmarks одного лица.
 
     landmarks — список NormalizedLandmark (478 точек).
     frame_shape — shape кадра (h, w, ...).
+    pose — необязательный (yaw, pitch, (tx, ty, tz)) из матрицы трансформации.
     Возвращает None, если точек не хватает (например, модель без радужки).
     """
     if landmarks is None or len(landmarks) < 478:
@@ -152,6 +161,13 @@ def extract_eye_features(landmarks: Sequence, frame_shape: tuple[int, ...]) -> O
     left_center = ((left_outer[0] + left_inner[0]) / 2, (left_top[1] + left_bottom[1]) / 2)
     right_center = ((right_outer[0] + right_inner[0]) / 2, (right_top[1] + right_bottom[1]) / 2)
 
+    yaw = pitch = 0.0
+    head_pos = (0.0, 0.0, 0.0)
+    if pose is not None:
+        yaw = float(pose[0])
+        pitch = float(pose[1])
+        head_pos = (float(pose[2][0]), float(pose[2][1]), float(pose[2][2]))
+
     return EyeFeatures(
         h_ratio=float(h_ratio),
         v_ratio=float(v_ratio),
@@ -161,4 +177,7 @@ def extract_eye_features(landmarks: Sequence, frame_shape: tuple[int, ...]) -> O
         eye_centers_px=(left_center, right_center),
         nose_norm=(float(landmarks[NOSE_TIP].x), float(landmarks[NOSE_TIP].y)),
         face_found=True,
+        head_yaw=yaw,
+        head_pitch=pitch,
+        head_pos=head_pos,
     )

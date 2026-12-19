@@ -14,13 +14,23 @@
     python app.py --recalibrate   # принудительная перекалибровка
     python app.py --keys          # сразу клавиатура (для отладки)
     python app.py --no-camera     # без камеры (проверка интерфейса)
+    python app.py --engine self   # наш движок (MediaPipe + 20 точек)
+
+Движки (config.json → "engine"):
+    eyegestures — EyeGestures v4 (GPL-3.0, NativeSensors): калибровка
+                  движущейся целью, компенсация позы головы; каждый запуск
+                  калибруется заново.
+    self        — наш стек: MediaPipe Face Landmarker → признаки глаз и
+                  позы → калибровка 20 точек → IDW/ridge-модель.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -39,11 +49,15 @@ from PyQt6.QtWidgets import (
 from app_config import Config, load_config, save_config
 from gaze import EMASmoother, FaceTracker, extract_eye_features
 from gaze.calibration import GazeCalibrator
+from gaze.dataset import GazeDataset
+from gaze.personal import PersonalGazeModel
 from keyboard_widget import KeyboardWidget
 
 ROOT = Path(__file__).resolve().parent
 CONFIG_PATH = ROOT / "config.json"
 CAL_PATH = ROOT / "calibration.json"
+PERSONAL_PATH = ROOT / "personal_model.json"
+USAGE_PATH = ROOT / "usage_labels.json"
 
 # Плотная калибровка: 20 точек (5×4), согласованное отступление от ФТ-2 /9.
 # Змейка уменьшает перемещение взгляда между соседними целями.
@@ -61,28 +75,66 @@ PAUSE_ALLOWED = {"pause", "recalib"}
 
 
 # =============================================================================
+# Кропы глаз (инкубатор: сырьё для будущей модели по картинке)
+# =============================================================================
+def _eye_crops(landmarks, frame) -> "np.ndarray | None":
+    """Оба глаза 36×60, серые, вокруг центров радужек (468, 473)."""
+    try:
+        h, w = frame.shape[:2]
+        patches = []
+        for c in (468, 473):
+            p = landmarks[c]
+            r = max(12, int(0.045 * w))
+            x0, y0 = int(p.x * w) - r, int(p.y * h) - r
+            x1, y1 = int(p.x * w) + r, int(p.y * h) + r
+            if x0 < 0 or y0 < 0 or x1 > w or y1 > h:
+                return None
+            g = cv2.cvtColor(frame[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
+            patches.append(cv2.resize(g, (60, 36)))
+        return np.stack(patches)        # (2, 36, 60) uint8
+    except Exception:  # noqa: BLE001
+        return None
+
+
+# =============================================================================
 # Поток камеры (ФТ-1)
 # =============================================================================
 class GazeWorker(QThread):
-    """Читает камеру, считает признаки взгляда и отдаёт их в GUI."""
+    """Читает камеру и отдаёт в GUI признаки взгляда или готовую точку."""
 
-    features_ready = pyqtSignal(float, float, float, float, float)  # h, v, ear, nh, nv
+    features_ready = pyqtSignal(float, float, float, float, float,
+                                float, float, float, float, float)  # h,v,ear,nh,nv,yaw,pitch,tx,ty,tz
     frame_ready = pyqtSignal(object)                   # аннотированный кадр (np)
+    crops_ready = pyqtSignal(object)                   # (2,36,60) uint8, оба глаза серые
     face_lost = pyqtSignal()
     failed = pyqtSignal(str)
+    notice = pyqtSignal(str)
+    # Движок eyegestures: точка взгляда и внутренняя калибровка движущейся целью
+    eg_point = pyqtSignal(float, float)                # точка взгляда в координатах экрана
+    eg_calib = pyqtSignal(float, float, int, int)      # цель калибровки, собрано, всего
+    eg_ready = pyqtSignal()                            # калибровка завершена
 
-    def __init__(self, cfg: Config, parent=None) -> None:
+    def __init__(self, cfg: Config, parent=None, size_provider=None) -> None:
         super().__init__(parent)
         self.cfg = cfg
         self._stop = False
+        self._size_provider = size_provider             # () -> (ширина, высота) окна
+        self._eg = None
+        self._recab = False
 
     def stop(self) -> None:
         self._stop = True
 
+    def recalibrate(self) -> None:
+        """Запросить перекалибровку (движок eyegestures)."""
+        self._recab = True
+
     def run(self) -> None:
         import cv2
 
-        cap = cv2.VideoCapture(self.cfg.camera)
+        # DirectShow: MSMF на Windows открывает камеру до ~47 с и после
+        # быстрого переоткрытия отдаёт чёрные кадры (наблюдалось 2026-12-03)
+        cap = cv2.VideoCapture(self.cfg.camera, cv2.CAP_DSHOW)
         if not cap.isOpened():
             self.failed.emit(
                 f"Камера #{self.cfg.camera} не открылась.\n"
@@ -91,6 +143,39 @@ class GazeWorker(QThread):
             return
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.cfg.face_width)
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.cfg.face_height)
+        # Фактическое разрешение: многие камеры (особенно VGA) игнорируют запрос
+        aw = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        ah = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        if (aw, ah) != (int(self.cfg.face_width), int(self.cfg.face_height)):
+            self.notice.emit(
+                f"Камера отдаёт {aw}x{ah} вместо {self.cfg.face_width}x{self.cfg.face_height}"
+            )
+
+        # Прогрев: сразу после открытия камера может отдавать чёрные кадры —
+        # отбрасываем их (иначе в превью и калибровке виден «чёрный экран»)
+        warm_ok = False
+        for _ in range(45):
+            ok, frame = cap.read()
+            if not ok:
+                self.failed.emit("Камера перестала отдавать кадры.")
+                cap.release()
+                return
+            if float(frame.mean()) > 1.5:
+                warm_ok = True
+                break
+        if not warm_ok:
+            self.failed.emit(
+                "Камера даёт чёрные кадры: проверьте шторку/объектив и что "
+                "камеру не занял другой процесс."
+            )
+            cap.release()
+            return
+
+        # --- Движок EyeGestures: сам детектит лицо и калибруется ---
+        if getattr(self.cfg, "engine", "self") == "eyegestures":
+            self._run_eyegestures(cap)
+            cap.release()
+            return
 
         try:
             tracker = FaceTracker(running_mode="video")
@@ -109,18 +194,27 @@ class GazeWorker(QThread):
                 frame = cv2.flip(frame, 1)
             ts_ms = int((time.perf_counter() - t0) * 1000)
 
-            landmarks = tracker.process(frame, timestamp_ms=ts_ms)
+            landmarks, pose = tracker.process_full(frame, timestamp_ms=ts_ms)
             if landmarks is None:
                 self.face_lost.emit()
                 continue
 
-            feats = extract_eye_features(landmarks, frame.shape)
+            feats = extract_eye_features(landmarks, frame.shape, pose=pose)
             if feats is None:
                 self.face_lost.emit()
                 continue
 
-            self.features_ready.emit(feats.h_ratio, feats.v_ratio, feats.ear,
-                                     feats.nose_norm[0], feats.nose_norm[1])
+            self.features_ready.emit(
+                feats.h_ratio, feats.v_ratio, feats.ear,
+                feats.nose_norm[0], feats.nose_norm[1],
+                feats.head_yaw, feats.head_pitch,
+                feats.head_pos[0], feats.head_pos[1], feats.head_pos[2],
+            )
+
+            if getattr(self.cfg, "crops", False):
+                cr = _eye_crops(landmarks, frame)
+                if cr is not None:
+                    self.crops_ready.emit(cr)
 
             # Лёгкая аннотация для углового превью
             h, w = frame.shape[:2]
@@ -138,6 +232,62 @@ class GazeWorker(QThread):
 
         tracker.release()
         cap.release()
+
+    # ------------------------------------------------------------------
+    def _run_eyegestures(self, cap) -> None:
+        """Цикл с движком EyeGestures v4 (GPL-3.0): точка взгляда + калибровка."""
+        import cv2
+
+        from gaze.engine_eyegestures import EyeGesturesEngine, EyeGesturesUnavailable
+
+        try:
+            w, h = self._size_provider() if self._size_provider else (1920, 1080)
+            self._eg = EyeGesturesEngine(w, h)
+        except EyeGesturesUnavailable as e:
+            self.failed.emit(str(e))
+            return
+        except Exception as e:  # noqa: BLE001
+            self.failed.emit(f"EyeGestures не запустился: {e}")
+            return
+
+        prev_cal = True
+        while not self._stop:
+            ok, frame = cap.read()
+            if not ok:
+                self.failed.emit("Камера перестала отдавать кадры.")
+                break
+
+            if self._recab:
+                self._recab = False
+                try:
+                    self._eg.restart()
+                except Exception as e:  # noqa: BLE001
+                    self.failed.emit(f"Перезапуск EyeGestures не удался: {e}")
+                    break
+                prev_cal = True
+
+            out = self._eg.process(frame)
+            if out is None:
+                self.face_lost.emit()
+                continue
+            x, y, calibrating, cx, cy = out
+
+            if calibrating:
+                self.eg_calib.emit(cx, cy, self._eg.done, self._eg.total)
+            else:
+                if prev_cal:
+                    self.eg_ready.emit()
+                self.eg_point.emit(x, y)
+            prev_cal = calibrating
+
+            # Превью зеркальное (движку уходит исходный кадр)
+            prev = cv2.flip(frame, 1) if self.cfg.mirror else frame
+            hh, ww = prev.shape[:2]
+            scale = 320.0 / max(ww, 1)
+            prev = cv2.resize(prev, (320, max(1, int(hh * scale))))
+            self.frame_ready.emit(prev)
+
+        self._eg = None
 
 
 # =============================================================================
@@ -271,8 +421,29 @@ class AppWindow(QMainWindow):
         # --- Состояние ---
         self.smoother = EMASmoother(alpha=cfg.alpha)
         self.calibrator: GazeCalibrator | None = None
-        self.raw: tuple[float, ...] | None = None       # h, v, ear, nh, nv
+        self.engine = getattr(cfg, "engine", "self")     # self | eyegestures
+        # Персональная модель (обучается сборщиком / в бою) поверх калибровки
+        self.personal: PersonalGazeModel | None = None
+        if getattr(cfg, "use_personal", True) and PERSONAL_PATH.exists():
+            try:
+                self.personal = PersonalGazeModel.load(PERSONAL_PATH)
+            except Exception:  # noqa: BLE001
+                self.personal = None
+        # Dwell-метки для дообучения в бою (с согласия — клавиша «Обучение»)
+        self.usage: list[dict] = []
+        self._usage_new = 0
+        self._usage_fitting = False
+        if USAGE_PATH.exists():
+            try:
+                self.usage = json.loads(USAGE_PATH.read_text(encoding="utf-8"))
+            except Exception:  # noqa: BLE001
+                self.usage = []
+        self.eg_pos: tuple[float, float] | None = None   # точка от EyeGestures
+        self.eg_calibrated = False                       # его калибровка завершена
+        self.eg_progress: tuple[int, int] = (0, 0)       # (собрано, всего)
+        self.raw: tuple[float, ...] | None = None       # h, v, ear, nh, nv, yaw, pitch, tx, ty, tz
         self.smooth: tuple[float, ...] | None = None
+        self._raw_hist: list[tuple[float, ...]] = []    # сырые кадры для гейта стабильности
         self.state = "calib"            # calib | keys
         self.paused = False
         self.upper = False
@@ -359,15 +530,27 @@ class AppWindow(QMainWindow):
         # --- Камера ---
         self.worker: GazeWorker | None = None
         if not no_camera:
-            self.worker = GazeWorker(cfg)
+            self.worker = GazeWorker(
+                cfg, size_provider=lambda: (self.width(), self.height())
+            )
             self.worker.features_ready.connect(self.on_features)
             self.worker.frame_ready.connect(self.on_frame)
             self.worker.face_lost.connect(self.on_face_lost)
             self.worker.failed.connect(self.on_worker_failed)
+            self.worker.notice.connect(self.flash_status)
+            self.worker.eg_point.connect(self.on_eg_point)
+            self.worker.eg_calib.connect(self.on_eg_calib)
+            self.worker.eg_ready.connect(self.on_eg_ready)
             self.worker.start()
 
         # --- Выбор страницы ---
-        if open_keys:
+        if self.engine == "eyegestures":
+            # У EyeGestures калибровка всегда при запуске; модель не сохраняется
+            if open_keys or no_camera:
+                self.goto_keys()
+            else:
+                self.goto_calib()
+        elif open_keys:
             self.calibrator = GazeCalibrator.load(CAL_PATH)
             self.goto_keys()
         elif not force_calib:
@@ -415,10 +598,38 @@ class AppWindow(QMainWindow):
             super().keyPressEvent(ev)
 
     # ------------------------------------------------------------ Камера ----
-    def on_features(self, h: float, v: float, ear: float, nh: float, nv: float) -> None:
-        self.raw = (h, v, ear, nh, nv)
+    # Гейты стабильности сэмплов (ФТ-2): не пишем сэмплы при моргании и движении
+    # головы — зашумлённые точки портят модель (главная причина провала прогона)
+    EAR_MIN = 0.16          # ниже — глаз закрыт (моргание)
+    HEAD_POS_DELTA = 0.010  # nh+nv за ~6 кадров (норм. коорд. кадра)
+    HEAD_ANG_DELTA = 0.05   # yaw+pitch за ~6 кадров (радианы)
+
+    def on_features(self, h: float, v: float, ear: float, nh: float, nv: float,
+                    yaw: float = 0.0, pitch: float = 0.0,
+                    tx: float = 0.0, ty: float = 0.0, tz: float = 0.0) -> None:
+        self.raw = (h, v, ear, nh, nv, yaw, pitch, tx, ty, tz)
+        hist = self._raw_hist
+        hist.append(self.raw)
+        if len(hist) > 8:
+            hist.pop(0)
         self.face_missing_since = None
         self._fps_count += 1
+
+    def _sample_ok(self) -> bool:
+        """True — сэмпл можно писать: глаза открыты, голова не движется."""
+        r = self.raw
+        if r is None:
+            return False
+        if r[2] < self.EAR_MIN:
+            return False
+        hist = self._raw_hist
+        if len(hist) >= 6:
+            old = hist[0]
+            dpos = abs(r[3] - old[3]) + abs(r[4] - old[4])
+            dang = abs(r[5] - old[5]) + abs(r[6] - old[6])
+            if dpos > self.HEAD_POS_DELTA or dang > self.HEAD_ANG_DELTA:
+                return False
+        return True
 
     def on_face_lost(self) -> None:
         self.raw = None
@@ -450,6 +661,32 @@ class AppWindow(QMainWindow):
         self._status_msg = msg
         self._status_msg_until = time.perf_counter() + seconds
 
+    # ------------------------------------------- EyeGestures (движок v4) ----
+    def on_eg_point(self, x: float, y: float) -> None:
+        self.eg_pos = (x, y)
+        self.face_missing_since = None
+
+    def on_eg_calib(self, x: float, y: float, done: int, total: int) -> None:
+        self.eg_progress = (done, total)
+        self.face_missing_since = None
+        if self.state == "calib":
+            self.calib_widget.set_target((x, y))
+            self.calib_widget.set_text(
+                "Калибровка взгляда — движущаяся цель",
+                "Следуйте глазами за точкой, голову держите неподвижно. "
+                f"Собрано {done} из {total}." if total else
+                "Следуйте глазами за точкой, голову держите неподвижно.",
+            )
+
+    def on_eg_ready(self) -> None:
+        self.eg_calibrated = True
+        self.eg_pos = None
+        self.calib_widget.set_target(None)
+        self.calib_widget.set_text("Калибровка завершена ✓",
+                                   "Переход к клавиатуре…")
+        self.flash_status("Калибровка EyeGestures завершена ✓", 3.0)
+        self.goto_keys()
+
     # -------------------------------------------------------- Калибровка ----
     def goto_calib(self) -> None:
         self.state = "calib"
@@ -457,6 +694,21 @@ class AppWindow(QMainWindow):
         self.overlay.set_paused(False)
         self.calib_widget.show()
         self.keyboard.hide()
+
+        if self.engine == "eyegestures":
+            self.eg_calibrated = False
+            self.eg_pos = None
+            self.eg_progress = (0, 0)
+            self.calib_widget.set_target(None)
+            self.calib_widget.set_text(
+                "Калибровка взгляда — движущаяся цель",
+                "Смотрите на точку, которая будет двигаться по экрану. "
+                "Голову держите неподвижно. Калибровка займёт около минуты.",
+            )
+            if self.worker is not None:
+                self.worker.recalibrate()
+            return
+
         self.calibrator = GazeCalibrator(1920, 1080)  # реальный размер — при fit
         self.smoother.reset()
         self.raw = self.smooth = None
@@ -472,7 +724,8 @@ class AppWindow(QMainWindow):
         self.calib_widget.set_text(
             "Калибровка взгляда — 20 точек (5×4)",
             "Смотрите строго в центр точки. ГОЛОВА НЕПОДВИЖНА — двигайте только глаза! "
-            "Сбор и проверка каждой из 20 точек, затем 4 промежуточные — около 1 мин 45 с.",
+            "Дрожание головы отслеживается: кадры с движением не учитываются. "
+            "Сбор и проверка каждой из 20 точек, затем 4 промежуточные — около 2 минут.",
         )
 
     def cal_target_px(self, idx: int) -> tuple[float, float]:
@@ -532,11 +785,15 @@ class AppWindow(QMainWindow):
         elif self.cal_phase == "collect":
             if (self.cal_timer_ms >= skip_ms and self.smooth is not None
                     and self.calibrator is not None):
-                feat = (self.smooth[0], self.smooth[1], self.smooth[3], self.smooth[4])
-                if val:
-                    self._val_cur.append(feat)
-                else:
-                    self.calibrator.add_sample(*feat)
+                # Пишем только стабильные кадры: глаза открыты, голова не едет
+                if self._sample_ok():
+                    feat = (self.smooth[0], self.smooth[1], self.smooth[3], self.smooth[4],
+                            self.smooth[5], self.smooth[6],
+                            self.smooth[7], self.smooth[8], self.smooth[9])
+                    if val:
+                        self._val_cur.append(feat)
+                    else:
+                        self.calibrator.add_sample(*feat)
             if self.cal_timer_ms >= collect_ms:
                 self._end_current_point()
 
@@ -588,7 +845,7 @@ class AppWindow(QMainWindow):
                 head = f"Промежуточная {q} из {len(self._QUARTERS)}"
             self.calib_widget.set_text(
                 f"{head} — повтор",
-                "Лицо не было видно! Посмотрите в камеру.",
+                "Лицо пропадало или голова двигалась! Замрите и смотрите в камеру.",
             )
             self.cal_phase = "acquire"
             self.cal_timer_ms = 0
@@ -698,6 +955,8 @@ class AppWindow(QMainWindow):
         self.keyboard.set_paused(self.paused)
 
     def _has_calibration(self) -> bool:
+        if self.engine == "eyegestures":
+            return self.eg_calibrated
         return self.calibrator is not None and self.calibrator.is_trained
 
     def on_key(self, key_id: str) -> None:
@@ -731,6 +990,12 @@ class AppWindow(QMainWindow):
             self._reset_dwell()
         elif key_id == "recalib":
             self.goto_calib()
+        elif key_id == "learn":
+            self.cfg.online_learning = not getattr(self.cfg, "online_learning", False)
+            save_config(self.cfg, CONFIG_PATH)
+            state = "ВКЛ — нажатия клавиш будут метками" if self.cfg.online_learning \
+                else "выкл"
+            self.flash_status(f"Дообучение в бою: {state}", 3.5)
         elif key_id == "dwell-":
             self.cfg.dwell_ms = max(600, self.cfg.dwell_ms - 100)
             save_config(self.cfg, CONFIG_PATH)
@@ -770,11 +1035,69 @@ class AppWindow(QMainWindow):
 
         frac = (now_ms - self.dwell_t0) / max(self.cfg.dwell_ms, 1)
         if frac >= 1.0:
+            self._collect_usage_label(key)
             self.on_key(key)
             self.cooldown_t0 = now_ms + 350      # защита от двойных срабатываний
             self._reset_dwell()
         else:
             self.keyboard.set_progress(key, frac)
+
+    # -------------------------------------------------- Дообучение в бою ----
+    def _collect_usage_label(self, btn) -> None:
+        """Dwell-активация клавиши = бесплатная метка (PACE, CHI 2016):
+        признаки в момент нажатия → центр клавиши. Только с согласия."""
+        if not getattr(self.cfg, "online_learning", False) or self.smooth is None:
+            return
+        try:
+            g = btn.mapToGlobal(QPoint(btn.width() // 2, btn.height() // 2))
+            wpos = self.mapFromGlobal(g)
+            self.usage.append({
+                "f": list(self.smooth[:2] + self.smooth[3:]),
+                "x": float(wpos.x()), "y": float(wpos.y()),
+            })
+            if len(self.usage) > 4000:
+                self.usage = self.usage[-4000:]
+            self._usage_new += 1
+            if self._usage_new >= 150:          # refit каждые ~150 меток (PACE)
+                self._usage_new = 0
+                self.flash_status("Дообучение по вашим нажатиям…", 1.5)
+                self._refit_usage()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _refit_usage(self) -> None:
+        if self._usage_fitting:
+            return
+        self._usage_fitting = True
+        threading.Thread(target=self._refit_worker, daemon=True).start()
+
+    def _refit_worker(self) -> None:
+        """Переобучение персональной модели: датасет сборщика + dwell-метки."""
+        try:
+            parts_x: list[np.ndarray] = []
+            parts_y: list[np.ndarray] = []
+            ds_paths = sorted((ROOT / "datasets").glob("dataset_*.json"))
+            if ds_paths:
+                X, Y = GazeDataset.merge(ds_paths).to_arrays()
+                if len(X):
+                    parts_x.append(X)
+                    parts_y.append(Y)
+            if self.usage:
+                parts_x.append(np.asarray([r["f"] for r in self.usage], dtype=np.float64))
+                parts_y.append(np.asarray([[r["x"], r["y"]] for r in self.usage],
+                                          dtype=np.float64))
+            if not parts_x:
+                return
+            X = np.vstack(parts_x)
+            Y = np.vstack(parts_y)
+            m = PersonalGazeModel()
+            m.fit(X, Y)
+            m.save(PERSONAL_PATH)
+            self.personal = m
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            self._usage_fitting = False
 
     # ------------------------------------------------------------- Главный --
     def tick(self) -> None:
@@ -808,14 +1131,28 @@ class AppWindow(QMainWindow):
 
         # Курсор взгляда (только на экране клавиатуры)
         pos: tuple[float, float] | None = None
-        if self.smooth is not None and self._has_calibration():
-            pos = self.calibrator.predict(  # type: ignore[union-attr]
-                self.smooth[0], self.smooth[1], self.smooth[3], self.smooth[4]
-            )
+        if self.engine == "eyegestures":
+            if self.eg_calibrated and self.eg_pos is not None:
+                pos = self.eg_pos
+        elif self.smooth is not None:
+            if self.personal is not None:
+                try:
+                    pos = self.personal.predict(self.smooth[:2] + self.smooth[3:])
+                except Exception:  # noqa: BLE001
+                    self.personal = None
+            if pos is None and self._has_calibration():
+                pos = self.calibrator.predict(  # type: ignore[union-attr]
+                    self.smooth[0], self.smooth[1], self.smooth[3], self.smooth[4],
+                    self.smooth[5], self.smooth[6],
+                    self.smooth[7], self.smooth[8], self.smooth[9],
+                )
         self.overlay.set_cursor(pos if self.state == "keys" else None)
 
         if self.state == "calib":
-            self.tick_calibration(dt_ms)
+            if self.engine == "eyegestures":
+                self.calib_widget.tick(dt_ms)
+            else:
+                self.tick_calibration(dt_ms)
         else:
             self.keyboard.tick(dt_ms)
             if pos is not None:
@@ -829,13 +1166,21 @@ class AppWindow(QMainWindow):
             msg = self._status_msg
         else:
             if self.smooth is not None:
-                hv = f"h={self.smooth[0]:.2f} v={self.smooth[1]:.2f} EAR={self.smooth[2]:.2f}"
+                hv = (f"h={self.smooth[0]:.2f} v={self.smooth[1]:.2f} "
+                      f"EAR={self.smooth[2]:.2f} yaw={self.smooth[5]:.2f} "
+                      f"pitch={self.smooth[6]:.2f}")
             else:
                 hv = "нет лица"
             mode = "ПАУЗА" if self.paused else "ввод"
-            cal = "калибровка ✓" if self._has_calibration() else "калибровки НЕТ"
+            if self.personal is not None:
+                cal = (f"персональная ✓ ({self.personal.kind}, "
+                       f"{self.personal.val_err_px:.0f} px)")
+            else:
+                cal = "калибровка ✓" if self._has_calibration() else "калибровки НЕТ"
+            learn = " | дообучение: вкл" if getattr(self.cfg, "online_learning", False) else ""
+            eng = " | EyeGestures v4 (GPL-3.0)" if self.engine == "eyegestures" else ""
             msg = (f"FPS {self.fps:4.1f} | {hv} | {cal} | "
-                   f"удерж {self.cfg.dwell_ms / 1000:.1f} с | {mode}")
+                   f"удерж {self.cfg.dwell_ms / 1000:.1f} с | {mode}{learn}{eng}")
         self.status.setText(msg)
 
     # ------------------------------------------------------------- Закрытие --
@@ -843,6 +1188,12 @@ class AppWindow(QMainWindow):
         if self.worker is not None:
             self.worker.stop()
             self.worker.wait(2000)
+        try:
+            USAGE_PATH.write_text(
+                json.dumps(self.usage, ensure_ascii=False), encoding="utf-8"
+            )
+        except Exception:  # noqa: BLE001
+            pass
         save_config(self.cfg, CONFIG_PATH)
         super().closeEvent(ev)
 
@@ -854,6 +1205,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--recalibrate", action="store_true", help="принудительная калибровка")
     p.add_argument("--keys", action="store_true", help="сразу клавиатура (отладка)")
     p.add_argument("--no-camera", action="store_true", help="без камеры (отладка интерфейса)")
+    p.add_argument("--engine", choices=("self", "eyegestures"), default=None,
+                   help="движок слежения: self (наш) или eyegestures (v4, GPL)")
     return p.parse_args()
 
 
@@ -862,6 +1215,8 @@ def main() -> int:
     cfg = load_config(CONFIG_PATH)
     if args.camera is not None:
         cfg.camera = args.camera
+    if args.engine is not None:
+        cfg.engine = args.engine
 
     app = QApplication(sys.argv)
     app.setStyle("Fusion")

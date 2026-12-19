@@ -4,5 +4,8 @@
   "dwell_ms": 700,
   "alpha": 0.35,
   "face_width": 1280,
-  "face_height": 720
+  "face_height": 720,
+  "engine": "self",
+  "use_personal": true,
+  "online_learning": false
 }

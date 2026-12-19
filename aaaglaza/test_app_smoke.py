@@ -19,6 +19,7 @@ import numpy as np
 from PyQt6.QtWidgets import QApplication
 
 import app as appmod
+from testing_profile import temporary_profile
 from app_config import Config
 from gaze.calibration import GazeCalibrator
 
@@ -61,6 +62,7 @@ def make_calibrator(w: int, h: int) -> GazeCalibrator:
     return cal
 
 
+@temporary_profile()
 def main() -> None:
     app = QApplication.instance() or QApplication([])
 

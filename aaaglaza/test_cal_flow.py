@@ -6,21 +6,20 @@
 2) gap действительно случается (взгляд отрывается от точки);
 3) честный гейт (до слияния) ≥85% на синтетической карте;
 4) после отчёта модель уточнена: 20 fit + 24 val = 44 якоря, роли в JSON;
-5) calibration.json сохранён с format_version=2 и ролями.
+5) calibration.json сохранён с format_version=3 и ролями.
 """
 
 from __future__ import annotations
 
 import json
 import os
-import tempfile
-from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtWidgets import QApplication
 
 import app as appmod
+from testing_profile import temporary_profile
 from app_config import Config
 
 
@@ -83,8 +82,7 @@ def main() -> None:
     app = QApplication.instance() or QApplication([])
     appmod.QMessageBox = _FakeMessageBox
 
-    with tempfile.TemporaryDirectory() as td:
-        appmod.CAL_PATH = Path(td) / "calibration.json"
+    with temporary_profile():
 
         win = appmod.AppWindow(Config(), force_calib=True, no_camera=True)
         win.timer.stop()
@@ -103,12 +101,16 @@ def main() -> None:
         iterations = 0
         while not (win.cal_phase == "report" and win.state != "calib"):
             if win.cal_phase == "collect" and win.calib_widget.target:
-                # Синтетическая «истинная карта»: признаки = норм. координаты цели
+                # Синтетическая «истинная карта»: признаки = норм. координаты цели.
+                # raw — стабильный кадр (глаза открыты, голова неподвижна), чтобы
+                # гейт стабильности пропускал сэмплы; smooth — то же самое.
                 tx, ty = win.calib_widget.target
                 w = win.width() or 800
                 h = win.height() or 600
                 fx, fy = tx / w, ty / h
-                win.smooth = (fx, fy, 0.0, 0.5, 0.5)
+                vec = (fx, fy, 0.30, 0.5, 0.5, 0.0, 0.0, 0.0, 0.0, 0.6)
+                win.raw = vec
+                win.smooth = vec
                 target_seen.add((round(tx), round(ty)))
             seen[win.cal_phase] = seen.get(win.cal_phase, 0) + 1
             win.tick_calibration(dt)
@@ -128,7 +130,7 @@ def main() -> None:
         assert len(win._val_buf) == 24, len(win._val_buf)
         for samples, sx, sy in win._val_buf:
             assert isinstance(samples, list) and len(samples) >= 5, len(samples)
-            assert isinstance(samples[0], tuple) and len(samples[0]) == 4
+            assert isinstance(samples[0], tuple) and len(samples[0]) == 9
 
         # 3) Гейт (честный, до слияния) ≥85%
         stats = win.calibrator.stats

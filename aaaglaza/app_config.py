@@ -15,6 +15,19 @@ class Config:
     alpha: float = 0.35             # EMA-сглаживание
     face_width: int = 1280
     face_height: int = 720
+    # Движок слежения:
+    #   "self"        — наш MediaPipe + калибровка 20 точек (gaze/calibration.py)
+    #   "eyegestures" — EyeGestures v4 (GPL-3.0): своя калибровка движущейся целью
+    engine: str = "self"
+    # Персональная модель (collector.py → personal_model.json): если обучена,
+    # используется вместо калибровки 20 точек
+    use_personal: bool = True
+    # Дообучение прямо во время набора: dwell-активация клавиши = метка
+    # («смотрел сюда»). Включается клавишей «Обучение» на клавиатуре.
+    online_learning: bool = False
+    # Инкубатор (incubator.py): GazeWorker отдаёт кропы глаз — для будущей
+    # модели по картинке. Приложению не нужен, включается только инкубатором.
+    crops: bool = False
 
     def clamp_dwell(self) -> None:
         self.dwell_ms = int(min(max(self.dwell_ms, 600), 2000))
