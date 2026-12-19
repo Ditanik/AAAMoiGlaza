@@ -451,6 +451,10 @@ class AppWindow(QMainWindow):
         self.timer.start(33)
 
         self.showFullScreen()
+        # Загрузка готовой калибровки: сразу компенсируем уход позы.
+        # Точка появится через ~1 с — в этот момент смотрите в центр экрана.
+        if self._center_check_pending:
+            QTimer.singleShot(1000, self.start_center_check)
 
     # ------------------------------------------------------------------ UI ---
     def _sync_overlay(self) -> None:
