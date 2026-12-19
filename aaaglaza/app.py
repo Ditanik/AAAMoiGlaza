@@ -798,7 +798,7 @@ class AppWindow(QMainWindow):
             if p is not None:
                 dx, dy = w / 2.0 - p[0], h / 2.0 - p[1]
                 # не даём «коррекции» улететь, если смотрели не в центр
-                lim_x, lim_y = 0.35 * w, 0.35 * h
+                lim_x, lim_y = 0.45 * w, 0.45 * h
                 self.drift = (float(np.clip(dx, -lim_x, lim_x)),
                               float(np.clip(dy, -lim_y, lim_y)))
                 print(f"[дрейф] предсказание ({p[0]:.0f},{p[1]:.0f}) -> "

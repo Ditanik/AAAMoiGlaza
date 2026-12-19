@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 """Коррекция дрейфа позы: секунда фиксации в центре сдвигает всё отображение.
 
 Проверяем:
@@ -77,8 +77,8 @@ def main() -> None:
     win.center_samples = [(0.05, 0.05, 0.5, 0.5)] * 10
     win.finish_center_check()
     print(f"ограничение: drift = ({win.drift[0]:+.1f}, {win.drift[1]:+.1f})")
-    assert abs(win.drift[0]) <= 0.35 * w + 1e-6
-    assert abs(win.drift[1]) <= 0.35 * h + 1e-6
+    assert abs(win.drift[0]) <= 0.45 * w + 1e-6
+    assert abs(win.drift[1]) <= 0.45 * h + 1e-6
 
     # 4. Без сэмплов — нулевая коррекция, переход к клавиатуре
     win.center_samples = []
