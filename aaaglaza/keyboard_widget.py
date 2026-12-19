@@ -130,6 +130,7 @@ class KeyboardWidget(QWidget):
         self._add(svc, "copy", "Копировать", "service", 2, 20)
         self._add(svc, "clear", "Очистить", "service", 2, 20)
         self._add(svc, "pause", "Пауза", "service", 2, 20)
+        self._add(svc, "center", "Центр", "service", 2, 20)
         self._add(svc, "recalib", "Калибровка", "service", 2, 20)
         self._add(svc, "dwell-", "Удерж −", "service", 1, 18)
         self._add(svc, "dwell+", "Удерж +", "service", 1, 18)

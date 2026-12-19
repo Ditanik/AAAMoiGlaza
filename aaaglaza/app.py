@@ -58,7 +58,7 @@ CAL_ORDER = [
 ]
 
 # Ключи, доступные в режиме «Пауза» (ФТ-10)
-PAUSE_ALLOWED = {"pause", "recalib"}
+PAUSE_ALLOWED = {"pause", "recalib", "center"}
 
 # «Прощение» короткого выхода взгляда за границу клавиши. Без него шум у края
 # клавиши обнуляет шкалу удержания, и нажатие становится невозможным: курсор
@@ -945,6 +945,9 @@ class AppWindow(QMainWindow):
             self._reset_dwell()
         elif key_id == "recalib":
             self.goto_calib()
+        elif key_id == "center":
+            # перемерить дрейф позы, не проходя калибровку заново
+            self.start_center_check()
         elif key_id == "dwell-":
             self.cfg.dwell_ms = max(600, self.cfg.dwell_ms - 100)
             save_config(self.cfg, CONFIG_PATH)

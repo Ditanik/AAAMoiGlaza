@@ -105,6 +105,11 @@ def main() -> None:
     assert win.feat_offset == (0.0, 0.0)
     assert win.state == "keys"
 
+    # 6. Кнопка «Центр» перемеряет дрейф, не проходя калибровку заново
+    win.on_key("center")
+    print(f"после «Центр»: state={win.state!r}, phase={win.cal_phase!r}")
+    assert win.state == "calib" and win.cal_phase == "center"
+
     win.close()
     print("\nТЕСТ КОРРЕКЦИИ ДРЕЙФА ПРОЙДЕН ✓")
 
