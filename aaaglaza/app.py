@@ -451,8 +451,6 @@ class AppWindow(QMainWindow):
         self.timer.start(33)
 
         self.showFullScreen()
-        if self._center_check_pending:
-            QTimer.singleShot(700, self.start_center_check)
 
     # ------------------------------------------------------------------ UI ---
     def _sync_overlay(self) -> None:
@@ -798,6 +796,7 @@ class AppWindow(QMainWindow):
         self.calib_widget.set_target(None)
         w, h = self.width(), self.height()
         self.feat_offset = (0.0, 0.0)
+        p = None
         if (self.calibrator is not None and len(self.center_samples) >= 5
                 and w > 0 and h > 0):
             med = np.median(np.asarray(self.center_samples, dtype=float), axis=0)
@@ -825,6 +824,12 @@ class AppWindow(QMainWindow):
                 print(f"[дрейф] предсказание ({p[0]:.0f},{p[1]:.0f}) -> "
                       f"сдвиг признаков ({dh:+.4f}, {dv:+.4f})", flush=True)
         self.cal_phase = "report"     # проверка завершена, дальше — клавиатура
+        # Если модель «застряла» на границе (взгляд далеко вне диапазона
+        # калибровки), коррекция по признакам не спасёт — честно предупреждаем.
+        if p is not None and abs(p[1] - h / 2.0) > 0.2 * h and abs(self.feat_offset[1]) < 1e-6:
+            self.flash_status(
+                "Вертикаль вне диапазона калибровки — пройдите калибровку заново", 10.0
+            )
         self.goto_keys()
 
     def finish_calibration(self) -> None:
