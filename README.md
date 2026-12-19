@@ -9,6 +9,7 @@
 | [02-grouped](iterations/02-grouped) | План двухуровневой раскладки | Пока без запуска |
 | [03-firefly](iterations/03-firefly) | Светлячок, проверка в разных позах и двухуровневая клавиатура | `python iterations/03-firefly/firefly.py` |
 | [04-focus](iterations/04-focus) | Три раунда, стрелки и живой прогноз между раундами | `python iterations/04-focus/firefly.py` |
+| [05-adaptive](iterations/05-adaptive) | Дообучение в разных позах, сравнение моделей | `python iterations/05-adaptive/firefly.py` |
 
 Держи настройки и результаты калибровки в папке своей версии. Запускай по одной версии на камеру. В legacy/nested-copy сохранён старый дубликат из исходного репозитория.
 
