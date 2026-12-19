@@ -317,6 +317,13 @@ class AppWindow(QMainWindow):
         self._status_msg_until = 0.0
         self._screen_checked = False     # сверяли ли калибровку с размером окна
         self._last_feature_t = 0.0       # когда последний раз пришли признаки
+        self._center_check_pending = False
+
+        # Коррекция дрейфа позы (сессия): смещение, измеренное по фиксации
+        # в центре экрана сразу после калибровки. Без неё уход позы на 1% кадра
+        # сдвигает курсор на треть экрана (вертикаль у многих почти плоская).
+        self.drift = (0.0, 0.0)
+        self.center_samples: list[tuple[float, ...]] = []
 
         # Калибровка: тайминги фаз (мс)
         self.cal_phase = "intro"            # intro | acquire | collect | report
@@ -423,6 +430,9 @@ class AppWindow(QMainWindow):
                     and loaded.format_version >= FORMAT_VERSION):
                 self.calibrator = loaded
                 self.goto_keys()
+                # Перед набором — секунда «посмотрите в центр»: компенсируем
+                # уход позы, накопившийся с момента калибровки.
+                self._center_check_pending = True
             else:
                 self.goto_calib()
                 if loaded is not None:
@@ -438,6 +448,8 @@ class AppWindow(QMainWindow):
         self.timer.start(33)
 
         self.showFullScreen()
+        if self._center_check_pending:
+            QTimer.singleShot(700, self.start_center_check)
 
     # ------------------------------------------------------------------ UI ---
     def _sync_overlay(self) -> None:
@@ -526,6 +538,8 @@ class AppWindow(QMainWindow):
         self.preview.hide()
         QTimer.singleShot(0, self._sync_overlay)
         self.calibrator = GazeCalibrator(1920, 1080)  # реальный размер — при fit
+        self.drift = (0.0, 0.0)
+        self.center_samples = []
         self.smoother.reset()
         self.raw = self.smooth = None
         self.cal_phase = "intro"          # intro | acquire | collect | report
@@ -581,6 +595,17 @@ class AppWindow(QMainWindow):
     def tick_calibration(self, dt_ms: int) -> None:
         self.cal_timer_ms += dt_ms
         self.calib_widget.tick(dt_ms)
+
+        # Проверка фиксации в центре (коррекция дрейфа позы)
+        if self.cal_phase == "center":
+            if self.smooth is not None and not self.blink:
+                self.center_samples.append(
+                    (self.smooth[0], self.smooth[1], self.smooth[3], self.smooth[4]))
+            # ждём не меньше 1.2 с, но даём до 8 с, если лицо ещё не в кадре
+            if self.cal_timer_ms >= 1200 and (len(self.center_samples) >= 8
+                                              or self.cal_timer_ms >= 8000):
+                self.finish_center_check()
+            return
 
         val = self.cal_stage == "val"
         # Тайминги (мс). Обе фазы сбора: 400 успокоение + 400 пропуск — первый
@@ -726,6 +751,58 @@ class AppWindow(QMainWindow):
                 "\nиспользовании уплывает. Лучше перекалиброваться, держа голову"
                 "\nнеподвижно и двигая только глазами.")
 
+    def start_center_check(self) -> None:
+        """Короткая проверка фиксации в центре экрана — измеряет дрейф позы.
+
+        Даже при идеальной калибровке поза за время калибровки немного уезжает.
+        У многих людей вертикальный признак почти плоский, поэтому уход позы
+        на 1% кадра даёт сдвиг в треть экрана («приходится смотреть выше»).
+        Одна секунда фиксации в центре измеряет этот сдвиг и компенсирует его.
+        """
+        if not self._has_calibration():
+            self.goto_keys()
+            return
+        self.state = "calib"
+        self.paused = False
+        self.overlay.set_paused(False)
+        self.calib_widget.show()
+        self.keyboard.hide()
+        self.text_label.hide()
+        self.preview.hide()
+        self._sync_overlay()
+        self.cal_phase = "center"
+        self.cal_timer_ms = 0
+        self.center_samples = []
+        # только свежие сэмплы этой проверки
+        self.smooth = None
+        self.smoother.reset()
+        self._set_cal_target((self.width() / 2.0, self.height() / 2.0))
+        self.calib_widget.set_text(
+            "Проверка взгляда",
+            "Смотрите в центр экрана 1 секунду, голову не двигайте.",
+        )
+
+    def finish_center_check(self) -> None:
+        """Считает смещение дрейфа по медиане сэмплов фиксации в центре."""
+        self.calib_widget.set_target(None)
+        w, h = self.width(), self.height()
+        self.drift = (0.0, 0.0)
+        if (self.calibrator is not None and len(self.center_samples) >= 5
+                and w > 0 and h > 0):
+            med = np.median(np.asarray(self.center_samples, dtype=float), axis=0)
+            p = self.calibrator.predict(*[float(x) for x in med])
+            if p is not None:
+                dx, dy = w / 2.0 - p[0], h / 2.0 - p[1]
+                # не даём «коррекции» улететь, если смотрели не в центр
+                lim_x, lim_y = 0.35 * w, 0.35 * h
+                self.drift = (float(np.clip(dx, -lim_x, lim_x)),
+                              float(np.clip(dy, -lim_y, lim_y)))
+                print(f"[дрейф] предсказание ({p[0]:.0f},{p[1]:.0f}) -> "
+                      f"сдвиг ({self.drift[0]:+.0f},{self.drift[1]:+.0f}) px",
+                      flush=True)
+        self.cal_phase = "report"     # проверка завершена, дальше — клавиатура
+        self.goto_keys()
+
     def finish_calibration(self) -> None:
         """Обучение на сборе → честная проверка на свежих сэмплах → слияние
         проверочных якорей в модель → отчёт по 20 точкам (порог 85%)."""
@@ -794,7 +871,7 @@ class AppWindow(QMainWindow):
         if box.clickedButton() is btn_repeat:
             self.goto_calib()
         else:
-            self.goto_keys()
+            self.start_center_check()
 
     # ------------------------------------------------------------ Клавиатура
     def goto_keys(self) -> None:
@@ -1001,6 +1078,11 @@ class AppWindow(QMainWindow):
                 self.smooth[0], self.smooth[1], self.smooth[3], self.smooth[4]
             )
         if pos is not None:
+            # Компенсация дрейфа позы, измеренного по центру экрана
+            if self.drift != (0.0, 0.0):
+                ww, hh = self.width(), self.height()
+                pos = (min(max(pos[0] + self.drift[0], 0.0), ww - 1.0),
+                       min(max(pos[1] + self.drift[1], 0.0), hh - 1.0))
             # One Euro по координатам: убирает дрожание на фиксации
             pos = self.oneeuro.update(pos[0], pos[1], max(dt_ms / 1000.0, 1e-3))
         elif self.raw is None:
