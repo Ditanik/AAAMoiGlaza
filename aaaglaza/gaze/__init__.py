@@ -10,7 +10,7 @@
 from .camera import open_camera, scan_cameras
 from .tracker import FaceTracker
 from .features import BLINK_EAR, EyeFeatures, extract_eye_features
-from .smoothing import EMASmoother, OneEuroSmoother
+from .smoothing import CursorStabilizer, EMASmoother, OneEuroSmoother
 from .classifier import GazeState, DirectionClassifier
 
 __all__ = [
@@ -22,6 +22,7 @@ __all__ = [
     "extract_eye_features",
     "EMASmoother",
     "OneEuroSmoother",
+    "CursorStabilizer",
     "GazeState",
     "DirectionClassifier",
 ]

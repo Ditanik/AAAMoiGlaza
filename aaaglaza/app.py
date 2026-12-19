@@ -37,8 +37,8 @@ from PyQt6.QtWidgets import (
 )
 
 from app_config import Config, load_config, save_config
-from gaze import (BLINK_EAR, EMASmoother, FaceTracker, OneEuroSmoother,
-                  extract_eye_features, open_camera)
+from gaze import (BLINK_EAR, CursorStabilizer, EMASmoother, FaceTracker,
+                  OneEuroSmoother, extract_eye_features, open_camera)
 from gaze.calibration import FORMAT_VERSION, GazeCalibrator
 from keyboard_widget import KeyboardWidget
 
@@ -305,6 +305,9 @@ class AppWindow(QMainWindow):
         # One Euro для координат курсора: на фиксации гасит дрожание, при
         # переводе взгляда не тормозит (в отличие от EMA).
         self.oneeuro = OneEuroSmoother()
+        # Медиана по последним ~0.45 с: убирает одиночные выбросы, из-за
+        # которых курсор дрожал на пол-буквы, не добавляя «плывучести».
+        self.stabilizer = CursorStabilizer(window_s=0.45)
         self.calibrator: GazeCalibrator | None = None
         self.raw: tuple[float, ...] | None = None       # h, v, ear, nh, nv
         self.smooth: tuple[float, ...] | None = None
@@ -510,6 +513,7 @@ class AppWindow(QMainWindow):
         # Камера отвалилась: гасим курсор, чтобы он не «застыл» на последней точке
         self.raw = self.smooth = None
         self.oneeuro.reset()
+        self.stabilizer.reset()
         self.overlay.set_cursor(None)
         self._reset_dwell()
         self.face_missing_since = time.perf_counter()
@@ -880,6 +884,7 @@ class AppWindow(QMainWindow):
         self.preview.show()
         self._sync_overlay()
         self.oneeuro.reset()
+        self.stabilizer.reset()
         self.calib_widget.hide()
         self.keyboard.show()
         self.keyboard.set_paused(self.paused)
@@ -1085,8 +1090,11 @@ class AppWindow(QMainWindow):
                        min(max(pos[1] + self.drift[1], 0.0), hh - 1.0))
             # One Euro по координатам: убирает дрожание на фиксации
             pos = self.oneeuro.update(pos[0], pos[1], max(dt_ms / 1000.0, 1e-3))
+            # медиана по окну времени: выбросы шума не доходят до курсора
+            pos = self.stabilizer.update(pos[0], pos[1], max(dt_ms / 1000.0, 1e-3))
         elif self.raw is None:
             self.oneeuro.reset()
+            self.stabilizer.reset()
         drawn = pos if self.state == "keys" else None
         self._last_cursor = drawn
         self.overlay.set_cursor(drawn)

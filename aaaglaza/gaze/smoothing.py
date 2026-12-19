@@ -16,6 +16,8 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 
+import numpy as np
+
 
 @dataclass
 class EMASmoother:
@@ -127,3 +129,35 @@ class OneEuroSmoother:
         self._dx.reset()
         self._dy.reset()
         self._prev = None
+
+
+class CursorStabilizer:
+    """Медиана координат курсора за последнее окно времени.
+
+    У веб-камеры шум признаков между кадрами даёт скачки курсора в десятки
+    пикселей (модель чувствительна: ~8000 px на единицу h). One Euro гасит
+    дрожание, но одиночные выбросы проскакивают. Медиана по нескольким кадрам
+    выбросы убирает полностью и при этом не «плывёт» на переводе взгляда так,
+    как это делает сильное EMA: окно короткое, задержка — половина окна.
+
+    Окно задаётся во времени, а не в кадрах, чтобы не зависеть от FPS.
+    """
+
+    def __init__(self, window_s: float = 0.45) -> None:
+        self.window_s = float(window_s)
+        self._buf: list[tuple[float, float, float]] = []   # (t, x, y)
+        self._t = 0.0
+
+    def update(self, x: float, y: float, dt: float) -> tuple[float, float]:
+        self._t += max(float(dt), 1e-3)
+        self._buf.append((self._t, float(x), float(y)))
+        # окно: не меньше 3 точек и не старше window_s
+        while len(self._buf) > 3 and self._t - self._buf[0][0] > self.window_s:
+            self._buf.pop(0)
+        xs = [p[1] for p in self._buf]
+        ys = [p[2] for p in self._buf]
+        return float(np.median(xs)), float(np.median(ys))
+
+    def reset(self) -> None:
+        self._buf.clear()
+        self._t = 0.0
