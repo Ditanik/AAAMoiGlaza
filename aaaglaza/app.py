@@ -322,10 +322,10 @@ class AppWindow(QMainWindow):
         self._last_feature_t = 0.0       # когда последний раз пришли признаки
         self._center_check_pending = False
 
-        # Коррекция дрейфа позы (сессия): смещение, измеренное по фиксации
-        # в центре экрана сразу после калибровки. Без неё уход позы на 1% кадра
-        # сдвигает курсор на треть экрана (вертикаль у многих почти плоская).
-        self.drift = (0.0, 0.0)
+        # Коррекция дрейфа позы (сессия). Это сдвиг ВХОДНЫХ признаков, а не выхода:
+# сдвиг выхода (-300 px) обрезал бы нижнюю часть экрана — нижние клавиши
+# становились недостижимыми. Сдвиг признаков сохраняет диапазон модели.
+        self.feat_offset = (0.0, 0.0)
         self.center_samples: list[tuple[float, ...]] = []
 
         # Калибровка: тайминги фаз (мс)
@@ -542,7 +542,7 @@ class AppWindow(QMainWindow):
         self.preview.hide()
         QTimer.singleShot(0, self._sync_overlay)
         self.calibrator = GazeCalibrator(1920, 1080)  # реальный размер — при fit
-        self.drift = (0.0, 0.0)
+        self.feat_offset = (0.0, 0.0)
         self.center_samples = []
         self.smoother.reset()
         self.raw = self.smooth = None
@@ -787,23 +787,43 @@ class AppWindow(QMainWindow):
         )
 
     def finish_center_check(self) -> None:
-        """Считает смещение дрейфа по медиане сэмплов фиксации в центре."""
+        """Считает сдвиг ПРИЗНАКОВ по фиксации в центре экрана.
+
+        Модель предсказывает для центральной точки не центр (уход позы).
+        Находим, насколько нужно подвинуть входные признаки h/v, чтобы
+        предсказание попало в центр, и применяем этот сдвиг ко всем кадрам.
+        Сдвиг входа, в отличие от сдвига выхода, не обрезает край экрана:
+        диапазон модели остаётся прежним, поэтому нижние клавиши достижимы.
+        """
         self.calib_widget.set_target(None)
         w, h = self.width(), self.height()
-        self.drift = (0.0, 0.0)
+        self.feat_offset = (0.0, 0.0)
         if (self.calibrator is not None and len(self.center_samples) >= 5
                 and w > 0 and h > 0):
             med = np.median(np.asarray(self.center_samples, dtype=float), axis=0)
-            p = self.calibrator.predict(*[float(x) for x in med])
+            h0, v0, nh0, nv0 = (float(x) for x in med)
+            p = self.calibrator.predict(h0, v0, nh0, nv0)
             if p is not None:
-                dx, dy = w / 2.0 - p[0], h / 2.0 - p[1]
-                # не даём «коррекции» улететь, если смотрели не в центр
-                lim_x, lim_y = 0.45 * w, 0.45 * h
-                self.drift = (float(np.clip(dx, -lim_x, lim_x)),
-                              float(np.clip(dy, -lim_y, lim_y)))
+                eps = 1e-4
+                dh = dv = 0.0
+                ph1 = self.calibrator.predict(h0 + eps, v0, nh0, nv0)
+                ph0 = self.calibrator.predict(h0 - eps, v0, nh0, nv0)
+                pv1 = self.calibrator.predict(h0, v0 + eps, nh0, nv0)
+                pv0 = self.calibrator.predict(h0, v0 - eps, nh0, nv0)
+                if ph1 is not None and ph0 is not None:
+                    slope_h = (ph1[0] - ph0[0]) / (2 * eps)
+                    if abs(slope_h) > 1.0:
+                        dh = (w / 2.0 - p[0]) / slope_h
+                if pv1 is not None and pv0 is not None:
+                    slope_v = (pv1[1] - pv0[1]) / (2 * eps)
+                    if abs(slope_v) > 1.0:
+                        dv = (h / 2.0 - p[1]) / slope_v
+                # ограничиваем сдвиг: если смотрели не в центр — не улетаем
+                dh = float(np.clip(dh, -0.15, 0.15))
+                dv = float(np.clip(dv, -0.15, 0.15))
+                self.feat_offset = (dh, dv)
                 print(f"[дрейф] предсказание ({p[0]:.0f},{p[1]:.0f}) -> "
-                      f"сдвиг ({self.drift[0]:+.0f},{self.drift[1]:+.0f}) px",
-                      flush=True)
+                      f"сдвиг признаков ({dh:+.4f}, {dv:+.4f})", flush=True)
         self.cal_phase = "report"     # проверка завершена, дальше — клавиатура
         self.goto_keys()
 
@@ -1079,15 +1099,12 @@ class AppWindow(QMainWindow):
         # Курсор взгляда (только на экране клавиатуры)
         pos: tuple[float, float] | None = None
         if self.smooth is not None and self._has_calibration():
+            dh, dv = self.feat_offset      # коррекция дрейфа — по ВХОДУ
             pos = self.calibrator.predict(  # type: ignore[union-attr]
-                self.smooth[0], self.smooth[1], self.smooth[3], self.smooth[4]
+                self.smooth[0] + dh, self.smooth[1] + dv,
+                self.smooth[3], self.smooth[4]
             )
         if pos is not None:
-            # Компенсация дрейфа позы, измеренного по центру экрана
-            if self.drift != (0.0, 0.0):
-                ww, hh = self.width(), self.height()
-                pos = (min(max(pos[0] + self.drift[0], 0.0), ww - 1.0),
-                       min(max(pos[1] + self.drift[1], 0.0), hh - 1.0))
             # One Euro по координатам: убирает дрожание на фиксации
             pos = self.oneeuro.update(pos[0], pos[1], max(dt_ms / 1000.0, 1e-3))
             # медиана по окну времени: выбросы шума не доходят до курсора
