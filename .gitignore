@@ -9,3 +9,5 @@ lab_calibration.json
 firefly_profile.npz
 focus_results.json
 /iterations/05-adaptive/profiles/
+/iterations/06-auto/profiles/
+/iterations/06-auto/hand_landmarker.task
