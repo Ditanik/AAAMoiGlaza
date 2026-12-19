@@ -33,6 +33,7 @@ from gaze import (
     EyeFeatures,
     FaceTracker,
     extract_eye_features,
+    open_camera,
 )
 
 # Рисуем контуры глаз из features
@@ -157,13 +158,12 @@ def run(args: argparse.Namespace) -> int:
             return 1
         frames = None
     else:
-        cap = cv2.VideoCapture(args.camera)
-        if not cap.isOpened():
-            print(f"Камера {args.camera} недоступна. Попробуйте --camera N или --video/--image.",
-                  file=sys.stderr)
+        # Подбор бэкенда: на Windows MSMF у части USB-камер не отдаёт кадры
+        cap = open_camera(args.camera, args.width, args.height)
+        if cap is None:
+            print(f"Камера {args.camera} недоступна (не открылась или не отдаёт кадры). "
+                  "Попробуйте --camera N или --video/--image.", file=sys.stderr)
             return 1
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, args.width)
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, args.height)
         frames = None
 
     # Окно (может быть недоступно без дисплея — тогда автоматически --no-display)

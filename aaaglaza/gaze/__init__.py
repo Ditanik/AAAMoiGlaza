@@ -7,16 +7,21 @@
 - classifier   — классификация направления взгляда и состояния моргания
 """
 
+from .camera import open_camera, scan_cameras
 from .tracker import FaceTracker
-from .features import EyeFeatures, extract_eye_features
-from .smoothing import EMASmoother
+from .features import BLINK_EAR, EyeFeatures, extract_eye_features
+from .smoothing import EMASmoother, OneEuroSmoother
 from .classifier import GazeState, DirectionClassifier
 
 __all__ = [
+    "open_camera",
+    "scan_cameras",
     "FaceTracker",
     "EyeFeatures",
+    "BLINK_EAR",
     "extract_eye_features",
     "EMASmoother",
+    "OneEuroSmoother",
     "GazeState",
     "DirectionClassifier",
 ]

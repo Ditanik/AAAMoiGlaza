@@ -6,7 +6,7 @@
 2) gap действительно случается (взгляд отрывается от точки);
 3) честный гейт (до слияния) ≥85% на синтетической карте;
 4) после отчёта модель уточнена: 20 fit + 24 val = 44 якоря, роли в JSON;
-5) calibration.json сохранён с format_version=2 и ролями.
+5) calibration.json сохранён с format_version=5 и ролями.
 """
 
 from __future__ import annotations
@@ -91,7 +91,8 @@ def main() -> None:
         assert win.state == "calib", win.state
         assert len(appmod.CAL_ORDER) == 20
         assert len(set(appmod.CAL_ORDER)) == 20
-        assert win.calibrator.idw_power == 1.5
+        assert win.calibrator.model == "poly2ridge", win.calibrator.model
+        assert win.calibrator.format_version == 5
         targets = [win.cal_target_px(i) for i in range(20)]
         assert len({x for x, y in targets}) == 5
         assert len({y for x, y in targets}) == 4
@@ -146,11 +147,12 @@ def main() -> None:
         assert roles[20:] == ["val"] * 24, roles[20:]
         assert win.calibrator.is_trained
 
-        # 5) JSON: version=2, роли, 44 точки
+        # 5) JSON: version=5 (ridge-модель), роли, 44 точки
         data = json.loads(appmod.CAL_PATH.read_text(encoding="utf-8"))
-        assert data["version"] >= 2, data["version"]
+        assert data["version"] == 5, data["version"]
         assert len(data["points"]) == 44, len(data["points"])
-        assert data["idw_power"] == 1.5
+        assert data["model"] == "poly2ridge", data.get("model")
+        assert data["coef"] is not None, "коэффициенты должны сохраняться"
         assert all("role" in p for p in data["points"])
         assert len(target_seen) == 24, len(target_seen)
         assert [p["role"] for p in data["points"]][20:] == ["val"] * 24

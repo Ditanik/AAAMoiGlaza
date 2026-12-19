@@ -37,8 +37,9 @@ from PyQt6.QtWidgets import (
 )
 
 from app_config import Config, load_config, save_config
-from gaze import EMASmoother, FaceTracker, extract_eye_features
-from gaze.calibration import GazeCalibrator
+from gaze import (BLINK_EAR, EMASmoother, FaceTracker, OneEuroSmoother,
+                  extract_eye_features, open_camera)
+from gaze.calibration import FORMAT_VERSION, GazeCalibrator
 from keyboard_widget import KeyboardWidget
 
 ROOT = Path(__file__).resolve().parent
@@ -58,6 +59,16 @@ CAL_ORDER = [
 
 # Ключи, доступные в режиме «Пауза» (ФТ-10)
 PAUSE_ALLOWED = {"pause", "recalib"}
+
+# «Прощение» короткого выхода взгляда за границу клавиши. Без него шум у края
+# клавиши обнуляет шкалу удержания, и нажатие становится невозможным: курсор
+# дребезжит между двумя клавишами, а прогресс каждый раз сбрасывается.
+_GRACE_MS = 150
+
+# Разброс носа (nh/nv) по точкам калибровки, после которого считаем, что голова
+# ездила: 3% кадра ≈ 22 px при 1280×720. Вертикаль, вытянутая наклоном головы,
+# при использовании «плывёт».
+_HEAD_MOTION_WARN = 0.03
 
 
 # =============================================================================
@@ -82,15 +93,16 @@ class GazeWorker(QThread):
     def run(self) -> None:
         import cv2
 
-        cap = cv2.VideoCapture(self.cfg.camera)
-        if not cap.isOpened():
+        # open_camera подбирает бэкенд: на Windows MSMF у части USB-камер
+        # «открывается», но кадры не отдаёт, а DSHOW работает.
+        cap = open_camera(self.cfg.camera, self.cfg.face_width, self.cfg.face_height)
+        if cap is None:
             self.failed.emit(
-                f"Камера #{self.cfg.camera} не открылась.\n"
-                "Попробуйте: python app.py --camera 1"
+                f"Камера #{self.cfg.camera} не открылась или не отдаёт кадры.\n"
+                "Попробуйте: python app.py --camera 1; проверьте, не занята ли\n"
+                "камера другой программой и разрешён ли к ней доступ в Windows."
             )
             return
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.cfg.face_width)
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.cfg.face_height)
 
         try:
             tracker = FaceTracker(running_mode="video")
@@ -263,13 +275,36 @@ class CalibWidget(QWidget):
 # =============================================================================
 class AppWindow(QMainWindow):
     def __init__(self, cfg: Config, force_calib: bool = False,
-                 open_keys: bool = False, no_camera: bool = False) -> None:
+                 open_keys: bool = False, no_camera: bool = False,
+                 debug: bool = False) -> None:
         super().__init__()
         self.cfg = cfg
         self.setWindowTitle("АААМоиГлаза — ввод текста взглядом")
 
+        # --- Отладочный лог (--debug): что видит камера и куда ставится курсор ---
+        self._debug_f = None
+        self._debug_last = 0.0
+        self._last_cursor: tuple[float, float] | None = None
+        if debug:
+            import csv
+
+            self._debug_f = open(ROOT / "debug_log.csv", "w", encoding="utf-8",
+                                 newline="")
+            self._debug_w = csv.writer(self._debug_f)
+            self._debug_w.writerow([
+                "t", "state", "calib_version", "screen_w", "screen_h", "points",
+                "raw_h", "raw_v", "raw_ear", "raw_nh", "raw_nv",
+                "smooth_h", "smooth_v", "pred_x", "pred_y", "drawn_x", "drawn_y",
+                "dwell_key", "blink", "fps", "hint",
+            ])
+            self._debug_f.flush()
+            print(f"[debug] лог: {ROOT / 'debug_log.csv'}", flush=True)
+
         # --- Состояние ---
         self.smoother = EMASmoother(alpha=cfg.alpha)
+        # One Euro для координат курсора: на фиксации гасит дрожание, при
+        # переводе взгляда не тормозит (в отличие от EMA).
+        self.oneeuro = OneEuroSmoother()
         self.calibrator: GazeCalibrator | None = None
         self.raw: tuple[float, ...] | None = None       # h, v, ear, nh, nv
         self.smooth: tuple[float, ...] | None = None
@@ -280,6 +315,8 @@ class AppWindow(QMainWindow):
         self.face_missing_since: float | None = None
         self._status_msg = ""
         self._status_msg_until = 0.0
+        self._screen_checked = False     # сверяли ли калибровку с размером окна
+        self._last_feature_t = 0.0       # когда последний раз пришли признаки
 
         # Калибровка: тайминги фаз (мс)
         self.cal_phase = "intro"            # intro | acquire | collect | report
@@ -295,6 +332,10 @@ class AppWindow(QMainWindow):
         self.dwell_key: str | None = None
         self.dwell_t0 = 0.0
         self.cooldown_t0 = 0.0
+        # Кандидат на смену клавиши для гистерезиса: (key_id | None, время появления)
+        self._pending: tuple[str | None, float] | None = None
+        # Глаза закрыты — признаки взгляда в этом кадре недостоверны
+        self.blink = False
 
         # Счётчики
         self._fps_count = 0
@@ -367,17 +408,27 @@ class AppWindow(QMainWindow):
             self.worker.start()
 
         # --- Выбор страницы ---
+        # Калибровки версий <3 (сделанные до исправления геометрии) смещены
+        # относительно окна на высоту панели текста, поэтому использовать их
+        # нельзя: нужна новая калибровка.
         if open_keys:
-            self.calibrator = GazeCalibrator.load(CAL_PATH)
+            loaded = GazeCalibrator.load(CAL_PATH)
+            if (loaded is not None and loaded.is_trained
+                    and loaded.format_version >= FORMAT_VERSION):
+                self.calibrator = loaded
             self.goto_keys()
         elif not force_calib:
             loaded = GazeCalibrator.load(CAL_PATH)
-            # Старый формат (v1, полином без nh/nv) отбрасываем — нужна новая калибровка
-            if loaded is not None and loaded.is_trained and loaded.format_version >= 2:
+            if (loaded is not None and loaded.is_trained
+                    and loaded.format_version >= FORMAT_VERSION):
                 self.calibrator = loaded
                 self.goto_keys()
             else:
                 self.goto_calib()
+                if loaded is not None:
+                    self.flash_status(
+                        "Калибровка от старой версии — пройдите заново", 8.0
+                    )
         else:
             self.goto_calib()
 
@@ -417,6 +468,7 @@ class AppWindow(QMainWindow):
     # ------------------------------------------------------------ Камера ----
     def on_features(self, h: float, v: float, ear: float, nh: float, nv: float) -> None:
         self.raw = (h, v, ear, nh, nv)
+        self._last_feature_t = time.perf_counter()
         self.face_missing_since = None
         self._fps_count += 1
 
@@ -443,6 +495,12 @@ class AppWindow(QMainWindow):
             pass
 
     def on_worker_failed(self, msg: str) -> None:
+        # Камера отвалилась: гасим курсор, чтобы он не «застыл» на последней точке
+        self.raw = self.smooth = None
+        self.oneeuro.reset()
+        self.overlay.set_cursor(None)
+        self._reset_dwell()
+        self.face_missing_since = time.perf_counter()
         self.status.setText(f"ОШИБКА: {msg}")
         QMessageBox.critical(self, "Камера", msg)
 
@@ -457,6 +515,16 @@ class AppWindow(QMainWindow):
         self.overlay.set_paused(False)
         self.calib_widget.show()
         self.keyboard.hide()
+        # ВАЖНО: цели калибровки заданы в координатах ОКНА, а CalibWidget рисует
+        # их в СВОИХ координатах. Пока страница калибровки лежит в layout под
+        # панелью текста (96–128 px), точка рисуется на высоту панели НИЖЕ
+        # записанной координаты: модель учит «взгляд → Y − offset», и затем
+        # курсор висит выше взгляда на эту величину по всему экрану.
+        # Поэтому на время калибровки панель текста и превью камеры скрываются:
+        # страница начинается в (0,0), и нарисованное совпадает с записанным.
+        self.text_label.hide()
+        self.preview.hide()
+        QTimer.singleShot(0, self._sync_overlay)
         self.calibrator = GazeCalibrator(1920, 1080)  # реальный размер — при fit
         self.smoother.reset()
         self.raw = self.smooth = None
@@ -492,6 +560,23 @@ class AppWindow(QMainWindow):
             return self.cal_target_px(idx)
         fx, fy = self._QUARTERS[idx - len(CAL_ORDER)]
         return fx * self.width(), fy * self.height()
+
+    def _set_cal_target(self, target: tuple[float, float] | None) -> None:
+        """Показать цель, заданную в координатах ОКНА.
+
+        Переводятся в координаты страницы калибровки, поэтому точка всегда
+        рисуется ровно там, где её координата уходит в модель. Это защита на
+        случай, если страница снова окажется смещена (панель текста, отступы
+        layout, другое DPI): раньше цели рисовались на высоту панели текста
+        ниже записанных, и курсор уезжал вверх на 96–128 px.
+        """
+        if target is None:
+            self.calib_widget.set_target(None)
+            return
+        local = self.calib_widget.mapFrom(
+            self, QPoint(int(round(target[0])), int(round(target[1])))
+        )
+        self.calib_widget.set_target((float(local.x()), float(local.y())))
 
     def tick_calibration(self, dt_ms: int) -> None:
         self.cal_timer_ms += dt_ms
@@ -531,7 +616,7 @@ class AppWindow(QMainWindow):
 
         elif self.cal_phase == "collect":
             if (self.cal_timer_ms >= skip_ms and self.smooth is not None
-                    and self.calibrator is not None):
+                    and not self.blink and self.calibrator is not None):
                 feat = (self.smooth[0], self.smooth[1], self.smooth[3], self.smooth[4])
                 if val:
                     self._val_cur.append(feat)
@@ -604,7 +689,7 @@ class AppWindow(QMainWindow):
             target = self.cal_target_px(idx)
             if self.calibrator is not None:
                 self.calibrator.start_point(*target)
-        self.calib_widget.set_target(target)
+        self._set_cal_target(target)
         if not keep_text:
             if val:
                 if idx < len(CAL_ORDER):
@@ -620,6 +705,26 @@ class AppWindow(QMainWindow):
                     f"Точка {idx + 1} из {len(CAL_ORDER)} — сбор",
                     "Смотрите в центр красной точки.",
                 )
+
+    def _head_motion_note(self) -> str:
+        """Предупреждение, если во время калибровки ездила голова.
+
+        Вертикаль, «вытянутая» наклоном головы, работает только пока голова
+        стоит в том же положении: при использовании она уплывает. Признак
+        движения — разброс носа (nh/nv) по точкам калибровки.
+        """
+        if self.calibrator is None or len(self.calibrator.points) < 2:
+            return ""
+        feats = np.asarray([p.median_feat() for p in self.calibrator.points],
+                           dtype=float)
+        span = float(max(feats[:, 3].max() - feats[:, 3].min(),
+                         feats[:, 2].max() - feats[:, 2].min()))
+        if span <= _HEAD_MOTION_WARN:
+            return ""
+        return (f"\n\n⚠ Голова во время калибровки смещалась (нос: {100 * span:.0f}% кадра)."
+                "\nВертикаль при этом частично «тянется» наклоном головы и при"
+                "\nиспользовании уплывает. Лучше перекалиброваться, держа голову"
+                "\nнеподвижно и двигая только глазами.")
 
     def finish_calibration(self) -> None:
         """Обучение на сборе → честная проверка на свежих сэмплах → слияние
@@ -670,6 +775,7 @@ class AppWindow(QMainWindow):
         text += (f"\nПроверено сеточных точек: {len(grid_pairs)}; порог 85%."
                  f"\nМодель уточнена: +{len(raw)} записей проверки (не новых позиций сетки)."
                  "\nДопуск проверки не гарантирует попадание в каждую клавишу.")
+        text += self._head_motion_note()
 
         # Отчёт по 20 точкам; это не проверка буквального ФТ-2 /9.
         box = QMessageBox(self)
@@ -693,6 +799,10 @@ class AppWindow(QMainWindow):
     # ------------------------------------------------------------ Клавиатура
     def goto_keys(self) -> None:
         self.state = "keys"
+        self.text_label.show()
+        self.preview.show()
+        self._sync_overlay()
+        self.oneeuro.reset()
         self.calib_widget.hide()
         self.keyboard.show()
         self.keyboard.set_paused(self.paused)
@@ -702,6 +812,8 @@ class AppWindow(QMainWindow):
 
     def on_key(self, key_id: str) -> None:
         """Срабатывание клавиши (dwell-шкала заполнена)."""
+        if key_id is None:            # защита: нажатие «в пустоту» невозможно
+            return
         self.keyboard.flash(key_id)
 
         if key_id.startswith("ch:"):
@@ -745,10 +857,30 @@ class AppWindow(QMainWindow):
     def _reset_dwell(self) -> None:
         self.dwell_key = None
         self.dwell_t0 = 0.0
+        self._pending = None
         self.keyboard.set_progress(None, 0.0)
 
-    def tick_dwell(self, pos: tuple[float, float], now_ms: float) -> None:
-        """Логика удержания взгляда (ФТ-3) + пауза (ФТ-10)."""
+    def _begin_dwell(self, key: str, now_ms: float) -> None:
+        self.dwell_key = key
+        self.dwell_t0 = now_ms
+        self._pending = None
+        self.keyboard.set_progress(None, 0.0)
+
+    def tick_dwell(self, pos: tuple[float, float], now_ms: float,
+                   frozen: bool = False) -> None:
+        """Логика удержания взгляда (ФТ-3) + пауза (ФТ-10).
+
+        frozen=True — глаза закрыты (моргание): шкала замирает, но НЕ
+        сбрасывается, чтобы моргание во время набора не отменяло прогресс.
+
+        Гистерезис: короткий (<_GRACE_MS) уход взгляда с клавиши — в том числе
+        в промежуток между клавишами или на панель текста — прогресс не
+        обнуляет. Без этого шум у границы клавиши сбрасывал шкалу каждый кадр,
+        и нажатие становилось невозможным даже при хорошей калибровке.
+        """
+        if frozen:
+            return
+
         gpos = self.overlay.mapToGlobal(QPoint(int(pos[0]), int(pos[1])))
         key = self.keyboard.key_at(gpos)
 
@@ -761,13 +893,33 @@ class AppWindow(QMainWindow):
             self._reset_dwell()
             return
 
-        if key is None or key != self.dwell_key:
-            # (в том числе ушли с клавиши — шкала сбрасывается)
-            self.dwell_key = key
-            self.dwell_t0 = now_ms
+        # Взгляд ни на одной клавише и накапливать нечего
+        if key is None and self.dwell_key is None:
             self.keyboard.set_progress(None, 0.0)
             return
 
+        if key != self.dwell_key:
+            # Первое попадание на клавишу — начинаем копить сразу
+            if self.dwell_key is None:
+                self._begin_dwell(key, now_ms)      # key здесь не None
+                return
+            # Ушли с клавиши (в т.ч. в промежуток = None): ждём _GRACE_MS
+            if self._pending is None or self._pending[0] != key:
+                self._pending = (key, now_ms)
+                return
+            if now_ms - self._pending[1] < _GRACE_MS:
+                return
+            # Выход затянулся — фиксируем смену
+            if key is None:
+                self._reset_dwell()
+            else:
+                self._begin_dwell(key, now_ms)
+            return
+
+        self._pending = None
+        if key is None:                              # на всякий случай
+            self._reset_dwell()
+            return
         frac = (now_ms - self.dwell_t0) / max(self.cfg.dwell_ms, 1)
         if frac >= 1.0:
             self.on_key(key)
@@ -790,11 +942,42 @@ class AppWindow(QMainWindow):
             self._fps_count = 0
             self._fps_last = now
 
-        # Сглаживание
-        if self.raw is not None:
+        # Проверка соответствия калибровки размеру экрана — один раз, когда окно уже
+        # получило реальный размер. Калибровка, снятая при другом разрешении
+        # (например, на 800×800 в тестах), даёт курсор, застрявший в маленькой
+        # области экрана, поэтому её нужно переснять.
+        if not self._screen_checked and self.calibrator is not None:
+            w, h = self.width(), self.height()
+            # ждём, пока окно получит настоящий полноэкранный размер
+            # (до этого QMainWindow может отдавать 640×480 по умолчанию)
+            if w >= 1024 and h >= 700:
+                self._screen_checked = True
+                cw, ch = self.calibrator.screen_w, self.calibrator.screen_h
+                if abs(cw - w) > 2 or abs(ch - h) > 2:
+                    self.flash_status(
+                        f"Калибровка снята для экрана {cw}×{ch}, а сейчас {w}×{h} — "
+                        "пройдите калибровку заново", 10.0
+                    )
+                    self.goto_calib()
+                    return
+
+        # Сторожевой таймер: если камера перестала присылать признаки (зависла,
+# отключилась, сменилась), НЕЛЬЗЯ продолжать сглаживать последний кадр —
+# иначе курсор замирает в последней точке и выглядит «застрявшим».
+        if self.raw is not None and now - self._last_feature_t > 1.0:
+            self.raw = None
+            if self.face_missing_since is None:
+                self.face_missing_since = now
+
+        # Моргание: закрытые глаза дают недостоверные признаки (радужка теряется,
+        # веки схлопываются), поэтому такой кадр не пускаем ни в сглаживание,
+        # ни в dwell — иначе курсор прыгает, а шкала удержания срывается.
+        self.blink = bool(self.raw is not None and self.raw[2] < BLINK_EAR)
+        if self.raw is not None and not self.blink:
             self.smooth = self.smoother.update(*self.raw)
-        else:
+        elif self.raw is None:
             self.smooth = None
+        # при моргании self.smooth и курсор замораживаются, а не сбрасываются
 
         # Подсказки (одна строка, приоритет сверху вниз)
         hint = ""
@@ -802,6 +985,11 @@ class AppWindow(QMainWindow):
             hint = "ЛИЦО НЕ НАЙДЕНО — посмотрите в камеру"
         elif self.state == "keys" and not self._has_calibration():
             hint = "НЕТ КАЛИБРОВКИ — взглядите на «Калибровка»"
+        elif self.raw is not None and not (0.05 <= self.raw[3] <= 0.95
+                                           and 0.05 <= self.raw[4] <= 0.95):
+            # нос у края кадра: лицо видно частично, признаки «плывут»,
+            # калибровка по такому кадру получается неточной
+            hint = "ЛИЦО У КРАЯ КАДРА — поправьте камеру, лицо должно быть в центре"
         elif self.raw is None and self.worker is None:
             hint = "Камера отключена (--no-camera)"
         self.overlay.set_hint(hint)
@@ -812,14 +1000,21 @@ class AppWindow(QMainWindow):
             pos = self.calibrator.predict(  # type: ignore[union-attr]
                 self.smooth[0], self.smooth[1], self.smooth[3], self.smooth[4]
             )
-        self.overlay.set_cursor(pos if self.state == "keys" else None)
+        if pos is not None:
+            # One Euro по координатам: убирает дрожание на фиксации
+            pos = self.oneeuro.update(pos[0], pos[1], max(dt_ms / 1000.0, 1e-3))
+        elif self.raw is None:
+            self.oneeuro.reset()
+        drawn = pos if self.state == "keys" else None
+        self._last_cursor = drawn
+        self.overlay.set_cursor(drawn)
 
         if self.state == "calib":
             self.tick_calibration(dt_ms)
         else:
             self.keyboard.tick(dt_ms)
             if pos is not None:
-                self.tick_dwell(pos, now_ms)
+                self.tick_dwell(pos, now_ms, frozen=self.blink)
             else:
                 self._reset_dwell()
 
@@ -829,7 +1024,8 @@ class AppWindow(QMainWindow):
             msg = self._status_msg
         else:
             if self.smooth is not None:
-                hv = f"h={self.smooth[0]:.2f} v={self.smooth[1]:.2f} EAR={self.smooth[2]:.2f}"
+                hv = (f"h={self.smooth[0]:.2f} v={self.smooth[1]:.2f} "
+                      f"EAR={self.smooth[2]:.2f}{' [моргание]' if self.blink else ''}")
             else:
                 hv = "нет лица"
             mode = "ПАУЗА" if self.paused else "ввод"
@@ -838,11 +1034,46 @@ class AppWindow(QMainWindow):
                    f"удерж {self.cfg.dwell_ms / 1000:.1f} с | {mode}")
         self.status.setText(msg)
 
+        # --- Отладочный лог (--debug): раз в 100 мс -------------------------
+        if self._debug_f is not None and now - self._debug_last >= 0.1:
+            self._debug_last = now
+            cal = self.calibrator
+
+            def cell(v):
+                return "" if v is None else round(float(v), 4)
+
+            raw = self.raw or (None,) * 5
+            sm = self.smooth or (None,) * 5
+            pred = pos or (None, None)
+            dr = self._last_cursor or (None, None)
+            try:
+                self._debug_w.writerow([
+                    round(now, 3), self.state,
+                    None if cal is None else cal.format_version,
+                    None if cal is None else cal.screen_w,
+                    None if cal is None else cal.screen_h,
+                    None if cal is None else len(cal.points),
+                    cell(raw[0]), cell(raw[1]), cell(raw[2]), cell(raw[3]), cell(raw[4]),
+                    cell(sm[0]), cell(sm[1]),
+                    cell(pred[0]), cell(pred[1]),
+                    cell(dr[0]), cell(dr[1]),
+                    self.dwell_key, int(self.blink), round(self.fps, 1), hint,
+                ])
+                self._debug_f.flush()
+            except Exception:  # noqa: BLE001 — лог не должен ломать приложение
+                self._debug_f = None
+
     # ------------------------------------------------------------- Закрытие --
     def closeEvent(self, ev) -> None:
         if self.worker is not None:
             self.worker.stop()
             self.worker.wait(2000)
+        if self._debug_f is not None:
+            try:
+                self._debug_f.close()
+            except OSError:
+                pass
+            self._debug_f = None
         save_config(self.cfg, CONFIG_PATH)
         super().closeEvent(ev)
 
@@ -854,6 +1085,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--recalibrate", action="store_true", help="принудительная калибровка")
     p.add_argument("--keys", action="store_true", help="сразу клавиатура (отладка)")
     p.add_argument("--no-camera", action="store_true", help="без камеры (отладка интерфейса)")
+    p.add_argument("--debug", action="store_true",
+                   help="писать debug_log.csv: признаки, предсказание, курсор")
     return p.parse_args()
 
 
@@ -870,6 +1103,7 @@ def main() -> int:
         force_calib=args.recalibrate,
         open_keys=args.keys,
         no_camera=args.no_camera,
+        debug=args.debug,
     )
     win.show()
     return app.exec()
