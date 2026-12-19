@@ -1,20 +1,32 @@
 # АААМоиГлаза · интеграционная версия
 
-Распакуй архив целиком. В PowerShell из папки с этим README выполни команды для Windows и Python 3.13.
+## Итерации
+
+| Папка | Состояние | Запуск из корня |
+|---|---|---|
+| [00-baseline](iterations/00-baseline) | Исходный код из main на 0cac8c8 без вложенной копии и тестовых медиа | `python iterations/00-baseline/app.py --camera 0` |
+| [01-personal](iterations/01-personal) | Текущая версия с автоматическим выбором камеры и персонализацией | `python iterations/01-personal/launch.py` |
+| [02-grouped](iterations/02-grouped) | План двухуровневой раскладки | Пока без запуска |
+
+Держи настройки и результаты калибровки в папке своей версии. Запускай по одной версии на камеру. В legacy/nested-copy сохранён старый дубликат из исходного репозитория.
+
+## Запуск 01-personal
+
+В PowerShell из папки с этим README выполни команды для Windows и Python 3.13.
 
 ```powershell
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r aaaglaza/requirements.txt
-.\.venv\Scripts\python.exe aaaglaza/launch.py
+.\.venv\Scripts\python.exe -m pip install -r iterations/01-personal/requirements.txt
+.\.venv\Scripts\python.exe iterations/01-personal/launch.py
 ```
 
-Запуск подбирает камеру и открывает клавиатуру с собственным движком. Для выбора по имени дополнительно установи pygrabber. Чтобы осмотреть интерфейс без камеры, запусти `aaaglaza/app.py --keys --no-camera` тем же Python.
+Запуск подбирает камеру и открывает клавиатуру с собственным движком. Для выбора по имени дополнительно установи pygrabber. Чтобы осмотреть интерфейс без камеры, запусти `iterations/01-personal/app.py --keys --no-camera` тем же Python.
 
 ## Дополнительные режимы
 
-- `aaaglaza/launch.py collector` собирает локальный датасет по движущейся мишени.
-- `aaaglaza/launch.py incubator` включает фоновую работу с камерой, отслеживает клики мыши и сохраняет фрагменты изображений глаз в aaaglaza/datasets/crops. Запускай осознанно и закрывай через значок в трее.
-- Для альтернативного движка установи eyeGestures==4.0.0 и запусти `aaaglaza/app.py --engine eyegestures --camera 0`, указав индекс своей камеры.
+- `iterations/01-personal/launch.py collector` собирает локальный датасет по движущейся мишени.
+- `iterations/01-personal/launch.py incubator` включает фоновую работу с камерой, отслеживает клики мыши и сохраняет фрагменты изображений глаз в iterations/01-personal/datasets/crops. Запускай осознанно и закрывай через значок в трее.
+- Для альтернативного движка установи eyeGestures==4.0.0 и запусти `iterations/01-personal/app.py --engine eyegestures --camera 0`, указав индекс своей камеры.
 
 Калибровка, история ввода, датасеты и персональная модель остаются в папке приложения. Не пересылай папку после использования. Онлайн-обучение в клавиатуре по умолчанию выключено.
 
@@ -22,7 +34,7 @@ python -m venv .venv
 
 ```powershell
 $env:QT_QPA_PLATFORM = 'offscreen'
-Get-ChildItem aaaglaza/test_*.py | ForEach-Object {
+Get-ChildItem iterations/01-personal/test_*.py | ForEach-Object {
     & .\.venv\Scripts\python.exe $_.FullName
     if ($LASTEXITCODE) { throw $_.Name }
 }
