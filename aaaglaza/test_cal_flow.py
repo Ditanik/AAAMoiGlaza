@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 """Тест потока калибровки без камеры (QT_QPA_PLATFORM=offscreen).
 
 Проверяет новую схему «на каждой точке: сбор → пауза gap → проверка»:
@@ -139,23 +139,25 @@ def main() -> None:
             f"mean={stats.mean_err_px:.0f} max={stats.max_err_px:.0f}"
         )
 
-        # 4) Модель уточнена: 20 fit + 24 val = 44 якоря
+        # 4) Модель уточнена: повторные замеры сетки усреднены с якорями
+        #    (20 fit + 4 промежуточные val = 24 точки), а не продублированы
         pts = win.calibrator.points
         roles = [p.role for p in pts]
-        assert len(pts) == 44, len(pts)
+        assert len(pts) == 24, len(pts)
         assert roles[:20] == ["fit"] * 20, roles[:20]
-        assert roles[20:] == ["val"] * 24, roles[20:]
+        assert roles[20:] == ["val"] * 4, roles[20:]
+        assert len(pts[0].samples) > 30, len(pts[0].samples)  # сбор + повторный замер
         assert win.calibrator.is_trained
 
-        # 5) JSON: version=5 (ridge-модель), роли, 44 точки
+        # 5) JSON: version=5 (ridge-модель), роли, 24 точки
         data = json.loads(appmod.CAL_PATH.read_text(encoding="utf-8"))
         assert data["version"] == 5, data["version"]
-        assert len(data["points"]) == 44, len(data["points"])
+        assert len(data["points"]) == 24, len(data["points"])
         assert data["model"] == "poly2ridge", data.get("model")
         assert data["coef"] is not None, "коэффициенты должны сохраняться"
         assert all("role" in p for p in data["points"])
         assert len(target_seen) == 24, len(target_seen)
-        assert [p["role"] for p in data["points"]][20:] == ["val"] * 24
+        assert [p["role"] for p in data["points"]][20:] == ["val"] * 4
 
         # Отчёт показан и содержит вердикт
         joined = "\n".join(_FakeMessageBox.shown)
@@ -168,3 +170,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+

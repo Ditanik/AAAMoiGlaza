@@ -199,17 +199,46 @@ class GazeCalibrator:
 
     def merge_val_points(
         self, items: list[tuple[list[tuple[float, ...]], float, float]]
-    ) -> None:
+    ) -> int:
         """Добавляет проверочные сэмплы как отдельные якоря (роль «val») и
         ПЕРЕОБУЧАЕТ модель. Гейт-статистика (self.stats) не перезаписывается:
-        она честно измерена до слияния, а результат слияния — stats_final."""
+        она честно измерена до слияния, а результат слияния — stats_final.
+
+        Якоря, которые сильно расходятся с уже обученной моделью, НЕ сливаются:
+        при проверке человек иногда смотрит мимо цели (устал, моргнул, отвлёкся),
+        и такой якорь тянет модель в сторону — именно так появлялось
+        систематическое смещение курсора. Возвращает число принятых якорей.
+        """
+        limit = 1.6 * float(np.hypot(*self.tol))
+        accepted = 0
         for samples, sx, sy in items:
-            self.points.append(
-                CalPoint(float(sx), float(sy), [tuple(s) for s in samples], role="val")
-            )
+            feats = np.asarray(samples, dtype=float)
+            if feats.size and self.is_trained:
+                med = np.median(feats, axis=0)
+                pred = self.predict(*tuple(float(x) for x in med))
+                if pred is not None and float(
+                    np.hypot(pred[0] - sx, pred[1] - sy)
+                ) > limit:
+                    continue          # выброс проверки — не портим модель
+            # повторный замер той же цели объединяем с её якорем: два визита
+            # усредняются, шум якоря падает, модель не «двоится»
+            same = None
+            for q in self.points:
+                if abs(q.sx - sx) < 30 and abs(q.sy - sy) < 30:
+                    same = q
+                    break
+            if same is not None:
+                same.samples.extend(tuple(s) for s in samples)
+            else:
+                self.points.append(
+                    CalPoint(float(sx), float(sy),
+                             [tuple(s) for s in samples], role="val")
+                )
+            accepted += 1
         if len(self.points) >= MIN_POINTS:
             self._fit_model()
             self.stats_final = self._evaluate()
+        return accepted
 
     # --- Базис и модель -----------------------------------------------------
     def _prepare(self) -> np.ndarray:

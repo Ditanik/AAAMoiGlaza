@@ -327,6 +327,7 @@ class AppWindow(QMainWindow):
 # становились недостижимыми. Сдвиг признаков сохраняет диапазон модели.
         self.feat_offset = (0.0, 0.0)
         self.center_samples: list[tuple[float, ...]] = []
+        self._center_auto = False      # True — замер сделан автопроверкой при старте
 
         # Калибровка: тайминги фаз (мс)
         self.cal_phase = "intro"            # intro | acquire | collect | report
@@ -454,7 +455,7 @@ class AppWindow(QMainWindow):
         # Загрузка готовой калибровки: сразу компенсируем уход позы.
         # Точка появится через ~1 с — в этот момент смотрите в центр экрана.
         if self._center_check_pending:
-            QTimer.singleShot(1000, self.start_center_check)
+            QTimer.singleShot(1000, lambda: self.start_center_check(auto=True))
 
     # ------------------------------------------------------------------ UI ---
     def _sync_overlay(self) -> None:
@@ -546,6 +547,7 @@ class AppWindow(QMainWindow):
         self.calibrator = GazeCalibrator(1920, 1080)  # реальный размер — при fit
         self.feat_offset = (0.0, 0.0)
         self.center_samples = []
+        self._center_auto = False
         self.smoother.reset()
         self.raw = self.smooth = None
         self.cal_phase = "intro"          # intro | acquire | collect | report
@@ -757,14 +759,18 @@ class AppWindow(QMainWindow):
                 "\nиспользовании уплывает. Лучше перекалиброваться, держа голову"
                 "\nнеподвижно и двигая только глазами.")
 
-    def start_center_check(self) -> None:
+    def start_center_check(self, auto: bool = False) -> None:
         """Короткая проверка фиксации в центре экрана — измеряет дрейф позы.
 
         Даже при идеальной калибровке поза за время калибровки немного уезжает.
         У многих людей вертикальный признак почти плоский, поэтому уход позы
         на 1% кадра даёт сдвиг в треть экрана («приходится смотреть выше»).
         Одна секунда фиксации в центре измеряет этот сдвиг и компенсирует его.
+
+        auto=True — запуск при старте: если замер получился заведомо
+        неверным (взгляд был не в центр), коррекция не применяется.
         """
+        self._center_auto = auto
         if not self._has_calibration():
             self.goto_keys()
             return
@@ -824,9 +830,20 @@ class AppWindow(QMainWindow):
                 # ограничиваем сдвиг: если смотрели не в центр — не улетаем
                 dh = float(np.clip(dh, -0.15, 0.15))
                 dv = float(np.clip(dv, -0.15, 0.15))
-                self.feat_offset = (dh, dv)
-                print(f"[дрейф] предсказание ({p[0]:.0f},{p[1]:.0f}) -> "
-                      f"сдвиг признаков ({dh:+.4f}, {dv:+.4f})", flush=True)
+                far = (abs(p[0] - w / 2.0) > 0.25 * w
+                       or abs(p[1] - h / 2.0) > 0.25 * h)
+                if far:
+                    # замер не похож на фиксацию в центре (смотрели в клавиатуру
+                    # или мимо точки) — такую коррекцию не применяем
+                    print("[дрейф] замер отклонён: взгляд был не в центр",
+                          flush=True)
+                    self.flash_status(
+                        "Замер отклонён — нажмите «Центр» и смотрите в точку "
+                        "в центре экрана", 8.0)
+                else:
+                    self.feat_offset = (dh, dv)
+                    print(f"[дрейф] предсказание ({p[0]:.0f},{p[1]:.0f}) -> "
+                          f"сдвиг признаков ({dh:+.4f}, {dv:+.4f})", flush=True)
         self.cal_phase = "report"     # проверка завершена, дальше — клавиатура
         # Если модель «застряла» на границе (взгляд далеко вне диапазона
         # калибровки), коррекция по признакам не спасёт — честно предупреждаем.
