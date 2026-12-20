@@ -220,20 +220,10 @@ class GazeCalibrator:
                     np.hypot(pred[0] - sx, pred[1] - sy)
                 ) > limit:
                     continue          # выброс проверки — не портим модель
-            # повторный замер той же цели объединяем с её якорем: два визита
-            # усредняются, шум якоря падает, модель не «двоится»
-            same = None
-            for q in self.points:
-                if abs(q.sx - sx) < 30 and abs(q.sy - sy) < 30:
-                    same = q
-                    break
-            if same is not None:
-                same.samples.extend(tuple(s) for s in samples)
-            else:
-                self.points.append(
-                    CalPoint(float(sx), float(sy),
-                             [tuple(s) for s in samples], role="val")
-                )
+            self.points.append(
+                CalPoint(float(sx), float(sy),
+                         [tuple(s) for s in samples], role="val")
+            )
             accepted += 1
         if len(self.points) >= MIN_POINTS:
             self._fit_model()
