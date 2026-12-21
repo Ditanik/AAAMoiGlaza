@@ -1,0 +1,11 @@
+QWidget { background: #10151d; color: #e6edf6; font: 14px "Segoe UI"; }
+QLabel#pageTitle { font-size: 30px; font-weight: 600; }
+QListWidget, QTableWidget, QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QPlainTextEdit {
+    background: #18212e; border: 1px solid #344355; border-radius: 4px; padding: 5px;
+}
+QListWidget::item { padding: 10px 8px; }
+QListWidget::item:selected, QTableWidget::item:selected { background: #255974; color: white; }
+QPushButton { background: #213345; border: 1px solid #41576c; border-radius: 4px; padding: 7px 12px; }
+QPushButton:hover { background: #2b4a60; }
+QPushButton:disabled { color: #8795a7; background: #17212d; }
+QHeaderView::section { background: #213345; color: #e6edf6; padding: 5px; border: 0; }
