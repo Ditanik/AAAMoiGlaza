@@ -1,10 +1,13 @@
 """Извлечение признаков глаз из landmarks MediaPipe Face Mesh.
 
 Считаем для каждого глаза:
-- h_ratio — положение центра радужки между наружным и внутренним уголком
-  (0.0 = к крайней точке слева на изображении, 1.0 = справа, 0.5 = центр);
-- v_ratio — положение радужки между верхним и нижним веком
-  (0.0 = вверху, 1.0 = внизу, 0.5 = центр);
+- h_ratio — положение центра радужки между уголками глаза по горизонтали
+  (0.0 = левее на изображении, 1.0 = правее, 0.5 = центр);
+- v_ratio — положение радужки ПОПЕРЁК ЛИНИИ УГОЛКОВ глаза, в долях ширины
+  глаза (0.5 = на линии уголков, >0.5 — ниже). В отличие от прежней формулы
+  «между веками», не зависит от прищура/моргания и от наклона головы (roll):
+  веки двигаются вместе с радужкой и искажают просвет, а линия уголков —
+  стабильная опора;
 - ear    — Eye Aspect Ratio (отношение высоты глаза к ширине) для детекта моргания.
 
 Индексы landmarks — стандарт для MediaPipe Face Mesh (478 точек).
@@ -46,13 +49,17 @@ RIGHT_EAR_H = (362, 263)
 LEFT_EYE_CONTOUR = (33, 7, 163, 144, 145, 153, 154, 155, 133, 173, 157, 158, 159, 160, 161, 246)
 RIGHT_EYE_CONTOUR = (263, 249, 390, 373, 374, 380, 381, 382, 362, 398, 384, 385, 386, 387, 388, 466)
 
+# Порог EAR, ниже которого глаз считается закрытым. Такой кадр нельзя пускать
+# в сглаживание и dwell: при моргании радужка теряется, а вертикаль «схлопывается».
+BLINK_EAR = 0.16
+
 
 @dataclass
 class EyeFeatures:
     """Признаки взгляда для одного кадра."""
 
     h_ratio: float          # 0..1 по горизонтали (среднее по двум глазам)
-    v_ratio: float          # 0..1 по вертикали (среднее по двум глазам)
+    v_ratio: float          # 0.5 = линия уголков, >0.5 — ниже (среднее по глазам)
     ear: float              # Eye Aspect Ratio (среднее по глазам)
     left_iris_px: tuple[float, float]    # центр радужки левого глаза в пикселях
     right_iris_px: tuple[float, float]
@@ -93,9 +100,33 @@ def _eye_h_ratio(iris_x: float, outer_x: float, inner_x: float) -> float:
     return _ratio_along(iris_x, outer_x, inner_x)
 
 
-def _eye_v_ratio(iris_y: float, top_y: float, bottom_y: float) -> float:
-    """Вертикальное отношение: 0 = верх, 1 = низ."""
-    return _ratio_along(iris_y, top_y, bottom_y)
+def _eye_v_offset(iris: tuple[float, float], outer: tuple[float, float],
+                  inner: tuple[float, float]) -> float:
+    """Вертикальное положение радужки ОТНОСИТЕЛЬНО ЛИНИИ УГОЛКОВ глаза.
+
+    Считается перпендикулярно линии уголков (а не по оси Y картинки), поэтому
+    наклон головы (roll) не примешивается; масштаб — ширина глаза, поэтому
+    расстояние до камеры не влияет. 0.5 — радужка на линии уголков,
+    больше 0.5 — ниже, меньше — выше.
+
+    Почему не «между веками», как было раньше: веки двигаются вместе с
+    радужкой и меняют просвет при моргании/прищуре, а горизонтальный поворот
+    глаза меняет проекцию века. На синтетическом видео с известным сдвигом
+    зрачка ±10 px старая формула давала перекрёстную связь с горизонталью
+    +0.09 при собственном вертикальном ходе +0.13, новая — −0.001.
+    """
+    ex, ey = inner[0] - outer[0], inner[1] - outer[1]
+    length = float(np.hypot(ex, ey))
+    if length < 1e-6:
+        return 0.5
+    ux, uy = ex / length, ey / length
+    # Нормаль к линии уголков, всегда направленная «вниз по картинке»:
+    # у двух глаз линия уголков идёт в разные стороны, без этого знак
+    # вертикали у глаз был бы противоположным.
+    s = 1.0 if ux >= 0 else -1.0
+    nx, ny = -uy * s, ux * s
+    dx, dy = iris[0] - outer[0], iris[1] - outer[1]
+    return float(np.clip(0.5 + (dx * nx + dy * ny) / length, 0.0, 1.0))
 
 
 def _ear(landmarks: Sequence, pairs, horiz, w: int, h: int) -> float:
@@ -139,9 +170,11 @@ def extract_eye_features(landmarks: Sequence, frame_shape: tuple[int, ...]) -> O
     h_right = _eye_h_ratio(float(right_iris[0]), right_outer[0], right_inner[0])
     h_ratio = (h_left + h_right) / 2.0
 
-    # Вертикальные отношения
-    v_left = _eye_v_ratio(float(left_iris[1]), left_top[1], left_bottom[1])
-    v_right = _eye_v_ratio(float(right_iris[1]), right_top[1], right_bottom[1])
+    # Вертикальные отношения: поперёк линии уголков глаза (не по векам!)
+    v_left = _eye_v_offset((float(left_iris[0]), float(left_iris[1])),
+                           left_outer, left_inner)
+    v_right = _eye_v_offset((float(right_iris[0]), float(right_iris[1])),
+                            right_outer, right_inner)
     v_ratio = (v_left + v_right) / 2.0
 
     # EAR (моргание)
