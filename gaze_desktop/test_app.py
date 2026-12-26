@@ -85,6 +85,62 @@ class DesktopTests(unittest.TestCase):
             finally:
                 window.close()
 
+    def test_game_calibration_checks_camera_before_showing_first_target(self):
+        with tempfile.TemporaryDirectory() as directory:
+            settings = QSettings(str(Path(directory) / "test.ini"), QSettings.Format.IniFormat)
+            with patch("gaze_desktop.app.QSettings", return_value=settings):
+                window = MainWindow(camera_enabled=False)
+            try:
+                window.show()
+                with patch("gaze_desktop.app.time.monotonic", return_value=10.):
+                    window.latest = Observation(10., None, 0., False, "Камера не видит глаза.")
+                    window.start_calibration("firefly")
+                with patch.object(window, "surface_has_focus", return_value=True):
+                    window.poll_surface(10.3)
+                    self.assertIsNone(window.surface.target)
+                    self.assertIn("не видит глаза", window.surface.camera_line)
+                    for stamp in (10.4, 10.55, 10.7):
+                        window.latest = Observation(stamp, (.5,) * 10, .9, False, "Глаза в кадре")
+                        window.handle_frame(window.latest)
+                    window.poll_surface(10.71)
+                self.assertEqual(window.surface.target, (.5, .5))
+                self.assertEqual(window.run.game, "firefly")
+                self.assertEqual(window.run.completed, 0)
+                self.assertFalse(window.surface.accepts_samples(window.surface.samples_after - .1))
+            finally:
+                window.close()
+
+    def test_missing_eyes_exit_preflight_with_visible_reason(self):
+        with tempfile.TemporaryDirectory() as directory:
+            settings = QSettings(str(Path(directory) / "test.ini"), QSettings.Format.IniFormat)
+            with patch("gaze_desktop.app.QSettings", return_value=settings):
+                window = MainWindow(camera_enabled=False)
+            try:
+                with patch("gaze_desktop.app.time.monotonic", return_value=10.):
+                    window.latest = Observation(10., None, 0., False, "Камера не видит глаза.")
+                    window.start_calibration("comet")
+                with patch.object(window, "surface_has_focus", return_value=True):
+                    window.poll_surface(16.1)
+                self.assertIsNone(window.surface)
+                self.assertIn("нет свежих кадров", window.calibration_result.text())
+            finally:
+                window.close()
+
+    def test_games_are_playable_with_mouse_without_profile(self):
+        with tempfile.TemporaryDirectory() as directory:
+            settings = QSettings(str(Path(directory) / "test.ini"), QSettings.Format.IniFormat)
+            with patch("gaze_desktop.app.QSettings", return_value=settings):
+                window = MainWindow(camera_enabled=False)
+            try:
+                window.navigate("training")
+                self.assertTrue(window.mouse_training.isChecked())
+                with patch.object(window, "show_on_screen"):
+                    window.start_exercise("arkanoid")
+                self.assertTrue(window.exercise.use_mouse)
+                self.assertEqual(window.exercise.mode, "arkanoid")
+            finally:
+                window.close()
+
     def test_typing_metrics_cyrillic(self):
         self.assertEqual(edit_distance("привет", "пирвет"), 2)
         report = typing_metrics("глаза", "глаз", 12, 1)

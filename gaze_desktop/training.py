@@ -171,7 +171,8 @@ class Exercise(QWidget):
         p.drawText(28, 44, GAMES[self.mode][0])
         p.setFont(QFont("Segoe UI", 12))
         p.drawText(28, 74, GAMES[self.mode][1])
-        p.drawText(28, 102, f"Очки {self.score}     Осталось {max(0, 35 - int(self.clock()-self.started))} с")
+        controls = "Мышь" if self.use_mouse else "Взгляд"
+        p.drawText(28, 102, f"{controls}   ·   Очки {self.score}   ·   Осталось {max(0, 35 - int(self.clock()-self.started))} с")
         if self.mode == "arkanoid":
             self.paint_arkanoid(p)
         elif self.mode == "guess":

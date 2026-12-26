@@ -32,6 +32,18 @@ def run(calibration, feature_fn=features, seed=84, fps=30):
 
 
 class ModelTests(unittest.TestCase):
+    def test_game_calibrations_use_nine_anchors_then_independent_checks(self):
+        regular = run(Calibration(SCREEN))
+        for game in ("firefly", "comet"):
+            with self.subTest(game=game):
+                guided = run(Calibration.for_game(SCREEN, "ridge", game), fps=30)
+                self.assertEqual(guided.status, "passed")
+                self.assertEqual(guided.report["game"], game)
+                self.assertEqual((len(guided.training), len(guided.verification)), (9, 5))
+                self.assertFalse({p.xy for p in guided.training} & {p.xy for p in guided.verification})
+                self.assertIn("repeat_center_error_px", guided.report)
+                self.assertLess(guided.elapsed_seconds, regular.elapsed_seconds)
+
     def test_comparison_has_independent_targets(self):
         cal = run(Calibration(SCREEN))
         self.assertEqual(cal.status, "passed")

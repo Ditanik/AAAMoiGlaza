@@ -22,6 +22,10 @@ _POSE_GUIDES = {
     (.56, .54): ("right", "Если удобно, слегка поверни голову вправо и смотри на точку"),
     (.50, .64): ("farther", "Если удобно, сядь чуть дальше и смотри на точку"),
 }
+_GAME_ROUTE = (
+    (.50, .50), (.50, .12), (.10, .12), (.10, .50), (.10, .86),
+    (.50, .86), (.90, .86), (.90, .50), (.90, .12),
+)
 _FIXATION_CUE = "Смотри на точку и моргай как обычно"
 _FIRST_CHECK = ((.24, .26), (.76, .25), (.74, .73), (.26, .72), (.51, .38))
 _CHECK_POOL = (
@@ -96,6 +100,7 @@ class Calibration:
         self.report: dict = {}
         self.round_reports: list[dict] = []
         self.failure_reason = ""
+        self.game = None
         self.status = "collecting"
         self.role = "train"
         self.progress = 0.
@@ -129,6 +134,15 @@ class Calibration:
         if _mode == "personalize" and _confirmed:
             self.training.extend(_confirmed)
             self._candidate_ready()
+
+    @classmethod
+    def for_game(cls, screen_size, algorithm, game, baseline=None):
+        if game not in ("firefly", "comet"):
+            raise ValueError("Для калибровки доступны Светлячок и Комета.")
+        route = _GAME_ROUTE if game == "comet" else _GRID
+        run = cls(screen_size, algorithm, baseline, targets=route)
+        run.game = game
+        return run
 
     @classmethod
     def for_keyboard(cls, screen_size, algorithm, bounds, baseline=None, *, key_size=None):
@@ -665,6 +679,8 @@ class Calibration:
         self._next_target()
 
     def _finish(self, passed, message):
+        if self.game:
+            self.report["game"] = self.game
         if not passed and self.failure_reason:
             self.report["failure_reason"] = self.failure_reason
         self.report["capture"] = self.diagnostics

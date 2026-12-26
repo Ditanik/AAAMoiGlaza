@@ -1,5 +1,7 @@
 import argparse
+from collections import deque
 import json
+import math
 import sys
 import time
 from pathlib import Path
@@ -106,8 +108,8 @@ class TargetSurface(QWidget):
     continued = pyqtSignal()
     pause_requested = pyqtSignal()
 
-    def __init__(self, *, extra_dim=False, clock=time.monotonic):
-        super().__init__(flags=Qt.WindowType.Window)
+    def __init__(self, parent=None, *, extra_dim=False, game=None, clock=time.monotonic):
+        super().__init__(parent, flags=Qt.WindowType.Window)
         self.setWindowTitle("АААМоиГлаза")
         self.target = None
         self.message = ""
@@ -121,15 +123,26 @@ class TargetSurface(QWidget):
         self.clock = clock
         self.last_paint = self.clock()
         self.extra_dim = extra_dim
+        self.game = game
+        self.collected = 0
+        self.effect_at = None
+        self.effect_started = 0.0
+        self.camera_line = ""
         self.waiting = False
         self.allow_pause = False
         self.stage = ""
         self.paused = False
         self.passive_close = False
         self.setCursor(Qt.CursorShape.BlankCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
-    def set_target(self, xy, message, progress=0.0, waiting=False):
+    def set_target(self, xy, message, progress=0.0, waiting=False, *, collected=None):
         now = self.clock()
+        if self.game and collected is not None and collected > self.collected and self.target is not None:
+            self.effect_at = self.target
+            self.effect_started = now
+        if collected is not None:
+            self.collected = collected
         if xy != self.target:
             self.origin = self.visible_target(now) or xy
             self.transition_started = now
@@ -177,21 +190,26 @@ class TargetSurface(QWidget):
         p.fillRect(self.rect(), QColor("#141d21" if self.extra_dim else "#243331"))
         p.setFont(QFont("Segoe UI", 13))
         flags = Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap
-        message_rect = QRectF(self.width()*.1, self.height()*.48, self.width()*.8, 76)
+        message_rect = QRectF(self.width()*.1, self.height()*.44, self.width()*.8, 96)
+        if self.game and self.effect_at and (elapsed := now - self.effect_started) < .44:
+            self.paint_reward(p, elapsed / .44)
         if visible := self.visible_target(now):
             x, y = visible
             center = QPointF(x*self.width(), y*self.height())
-            batch_y = self.height() - 68 if y < .70 else 16
-            message_rect = QRectF(self.width()*.15, batch_y, self.width()*.7, 45)
+            batch_y = self.height() - 105 if y < .68 else 49
+            message_rect = QRectF(self.width()*.15, batch_y, self.width()*.7, 65)
+            if self.game:
+                self.paint_game_target(p, center, now)
             p.setPen(QPen(QColor("#597f74"), 2))
-            p.setBrush(QColor("#324844"))
+            p.setBrush(Qt.BrushStyle.NoBrush if self.game else QColor("#324844"))
             p.drawEllipse(center, 20, 20)
             p.setPen(QPen(QColor("#83b7a4"), 4, cap=Qt.PenCapStyle.RoundCap))
             p.drawArc(QRectF(center.x()-27, center.y()-27, 54, 54),
                       90*16, int(-360*16*self.display_progress))
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor("#c0d8cf"))
-            p.drawEllipse(center, 5, 5)
+            if not self.game:
+                p.setBrush(QColor("#c0d8cf"))
+                p.drawEllipse(center, 5, 5)
         p.setPen(QColor("#c6d6d1"))
         p.drawText(message_rect, int(flags), self.message)
         p.setPen(QColor("#a8bcb7"))
@@ -202,6 +220,39 @@ class TargetSurface(QWidget):
         if self.stage:
             p.drawText(QRectF(self.width()*.55, 10, self.width()*.42, 30),
                        int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter), self.stage)
+        if self.camera_line:
+            p.drawText(QRectF(16, self.height()-35, self.width()-32, 24),
+                       int(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter), self.camera_line)
+
+    def paint_game_target(self, p, center, now):
+        p.setPen(Qt.PenStyle.NoPen)
+        if self.game == "firefly":
+            p.setBrush(QColor("#608878"))
+            p.drawEllipse(center + QPointF(-7, -3), 7, 3)
+            p.drawEllipse(center + QPointF(7, -3), 7, 3)
+            p.setBrush(QColor("#b3ad68"))
+            p.drawEllipse(center, 7, 9)
+            p.setBrush(QColor("#e2d38c"))
+            p.drawEllipse(center + QPointF(0, 3), 4, 4)
+        else:
+            for index in (3, 2, 1):
+                xy = self.visible_target(now - .038 * index)
+                tail = QPointF(xy[0]*self.width(), xy[1]*self.height())
+                p.setBrush(QColor(119, 177, 174, 110 // index))
+                p.drawEllipse(tail, 6 - index, 6 - index)
+            p.setBrush(QColor("#a3c4c0"))
+            p.drawEllipse(center, 8, 8)
+
+    def paint_reward(self, p, fraction):
+        x, y = self.effect_at
+        origin = QPointF(x*self.width(), y*self.height())
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(223, 201, 127, int(145*(1-fraction))))
+        for i in range(7):
+            angle = i * 2 * math.pi / 7
+            radius = 9 + 25 * fraction
+            center = origin + QPointF(radius * math.cos(angle), radius * math.sin(angle))
+            p.drawEllipse(center, 2, 2)
 
 
 class MainWindow(QMainWindow):
@@ -240,6 +291,10 @@ class MainWindow(QMainWindow):
         self.typing_trial = None
         self.surface = None
         self.run = None
+        self.surface_opened = 0.0
+        self.surface_blurred = None
+        self.calibration_ready_frames = deque(maxlen=6)
+        self.calibration_started = False
         self.run_kind = ""
         self.exercise = None
         self.closing = False
@@ -292,7 +347,7 @@ class MainWindow(QMainWindow):
         self.nav_group = QButtonGroup(self, exclusive=True)
         self.nav_buttons = {}
         for code, title in (("input", "Ввод текста"), ("setup", "Камера и настройка"),
-                            ("training", "Тренировка"), ("research", "Исследование")):
+                            ("training", "Игры и тренировка"), ("research", "Исследование")):
             control = button(title, lambda checked=False, name=code: self.navigate(name))
             control.setObjectName("navButton")
             control.setCheckable(True)
@@ -438,11 +493,14 @@ class MainWindow(QMainWindow):
 
         calibration_card, calibrate = panel()
         calibrate.addWidget(label("Подстрой взгляд", "sectionTitle"))
-        calibrate.addWidget(label("Следи за точкой, пока кольцо не заполнится. Если точка задержится, держи взгляд на ней чуть дольше.", "description", True))
-        self.calibrate_button = button("Начать калибровку", lambda: self.start_calibration("full"), primary=True)
+        calibrate.addWidget(label("Поймай светлячков взглядом. После игры приложение проверит точность на новых целях.", "description", True))
+        self.calibrate_button = button("Калибровка со Светлячком", lambda: self.start_calibration("firefly"), primary=True)
+        self.standard_calibration = button("Обычные точки", lambda: self.start_calibration("full"))
         self.drift_button = button("Уточнить центр", lambda: self.start_calibration("drift"))
         self.calibration_result = label("", "small", True)
         calibrate.addWidget(self.calibrate_button)
+        calibrate.addWidget(self.standard_calibration)
+        calibrate.addWidget(button("Открыть игры", lambda: self.navigate("training")))
         calibrate.addWidget(self.drift_button)
         calibrate.addWidget(self.calibration_result)
         calibrate.addWidget(button("Открыть диагностику", lambda: self.navigate("research")))
@@ -493,13 +551,16 @@ class MainWindow(QMainWindow):
         layout = QGridLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(12)
-        self.mouse_training = QCheckBox("Попробовать упражнения мышью")
+        self.mouse_training = QCheckBox("Управление мышью для обычных игр")
         layout.addWidget(self.mouse_training, 0, 0, 1, 2)
         for i, (code, (title, description)) in enumerate(GAMES.items()):
             frame, column = panel()
             column.addWidget(label(title, "sectionTitle"))
             column.addWidget(label(description, "description", True), 1)
-            column.addWidget(button("Начать", lambda checked=False, mode=code: self.start_exercise(mode)))
+            if code in ("firefly", "comet"):
+                column.addWidget(button("Собрать профиль с камерой",
+                    lambda checked=False, mode=code: self.start_calibration(mode), primary=True))
+            column.addWidget(button("Играть", lambda checked=False, mode=code: self.start_exercise(mode)))
             layout.addWidget(frame, 1 + i // 2, i % 2)
         accuracy, accuracy_layout = panel()
         accuracy_layout.addWidget(label("Проверка точности", "sectionTitle"))
@@ -695,11 +756,11 @@ class MainWindow(QMainWindow):
         if state != Qt.ApplicationState.ApplicationActive:
             self.typing.reset_gaze()
             self.smoother.reset()
-            if self.surface or self.exercise:
+            if self.exercise:
                 QTimer.singleShot(250, self.stop_inactive_run)
 
     def stop_inactive_run(self):
-        if QApplication.applicationState() != Qt.ApplicationState.ApplicationActive and (self.surface or self.exercise):
+        if QApplication.applicationState() != Qt.ApplicationState.ApplicationActive and self.exercise:
             self.stop_action()
 
     def navigate(self, page):
@@ -712,15 +773,17 @@ class MainWindow(QMainWindow):
         self.nav_buttons[page].setChecked(True)
         self.pages.setCurrentWidget(self.page_scrolls[page])
         titles = {"input": "Ввод текста", "setup": "Камера и калибровка",
-                  "training": "Тренировка", "research": "Исследование"}
+                  "training": "Игры и тренировка", "research": "Исследование"}
         hints = {
             "input": "Удерживай взгляд на клавише для выбора. Esc приостанавливает ввод.",
             "setup": "Выбери камеру и пройди калибровку для этого экрана.",
-            "training": "Упражнения дают обратную связь и не меняют персональную модель.",
+            "training": "Светлячок и Комета собирают профиль с камерой. Обычные игры можно начать мышью.",
             "research": "Сравни модели на контрольных точках и измерь набор фразы.",
         }
         self.title.setText(titles[page])
         self.hint.setText(hints[page])
+        if page == "training" and not self.profile:
+            self.mouse_training.setChecked(True)
         if page == "input":
             QTimer.singleShot(0, self.check_keyboard_placement)
 
@@ -738,20 +801,28 @@ class MainWindow(QMainWindow):
         widget.windowHandle().setScreen(self.screen)
         widget.setGeometry(self.screen.geometry())
         widget.showFullScreen()
+        widget.raise_()
         widget.activateWindow()
+        widget.windowHandle().requestActivate()
         widget.setFocus()
 
     def open_surface(self):
         self.typing.emergency_stop()
-        self.surface = TargetSurface(extra_dim=self.dim_calibration.isChecked())
+        self.surface = TargetSurface(self, extra_dim=self.dim_calibration.isChecked(), game=getattr(self.run, "game", None))
         self.surface.canceled.connect(self.stop_action)
         self.surface.continued.connect(self.advance_pose)
         self.surface.pause_requested.connect(self.pause_calibration)
         self.surface.allow_pause = isinstance(self.run, Calibration)
+        self.surface_opened = time.monotonic()
+        self.surface_blurred = None
+        self.calibration_started = not isinstance(self.run, Calibration)
+        self.calibration_ready_frames.clear()
+        if not self.calibration_started:
+            self.surface.set_target(None, "Ищу оба глаза. Можно смотреть спокойно и моргать.")
         self.show_on_screen(self.surface)
 
     def pause_calibration(self):
-        if isinstance(self.run, Calibration):
+        if isinstance(self.run, Calibration) and self.calibration_started:
             self.run.toggle_pause(time.monotonic())
             self.advance_run(time.monotonic())
 
@@ -765,6 +836,8 @@ class MainWindow(QMainWindow):
                 self.run = Calibration.repair(self.size_px, self.profile, self.repair_zone.currentData())
             elif kind == "personalize":
                 self.run = Calibration.personalize(self.size_px, self.profile)
+            elif kind in ("firefly", "comet"):
+                self.run = Calibration.for_game(self.size_px, self.algorithm.currentData(), kind, self.profile)
             else:
                 self.run = Calibration(self.size_px, self.algorithm.currentData(), baseline=self.profile)
         except ValueError as error:
@@ -940,9 +1013,8 @@ class MainWindow(QMainWindow):
             self.run.advance_pose(time.monotonic())
 
     def start_exercise(self, mode):
-        mouse = self.mouse_training.isChecked()
-        if not mouse and (not self.profile or not self.camera_ready()):
-            self.announce("Для тренировки взглядом нужна рабочая камера и калибровка.")
+        mouse = self.mouse_training.isChecked() or self.profile is None
+        if not mouse and not self.camera_ready():
             return
         self.typing.emergency_stop()
         self.exercise = Exercise(mode)
@@ -979,6 +1051,8 @@ class MainWindow(QMainWindow):
             surface.deleteLater()
         self.run = None
         self.run_kind = ""
+        self.calibration_started = False
+        self.surface_blurred = None
         self.smoother.reset()
 
     def stop_action(self):
@@ -1094,8 +1168,8 @@ class MainWindow(QMainWindow):
             self.smoother.reset()
         if self.exercise and not self.exercise.use_mouse and now - self.last_frame >= .35:
             self.exercise.observe(None, now)
-        if self.run and self.surface.isActiveWindow():
-            self.advance_run(now)
+        if self.run and self.surface:
+            self.poll_surface(now)
         if self.camera_check and now - self.camera_check.started >= self.camera_check.duration:
             self.finish_camera_check(now)
         if now - self.last_status_update >= .50:
@@ -1103,9 +1177,15 @@ class MainWindow(QMainWindow):
             self.last_status_update = now
 
     def handle_frame(self, observation):
-        if self.surface and (not self.surface.isActiveWindow() or self.surface.windowHandle().screen() is not self.screen
-                             or not self.surface.accepts_samples(observation.timestamp)):
-            return
+        if self.surface:
+            if not self.surface_has_focus():
+                return
+            if not self.calibration_started:
+                if observation.features is not None and not observation.closed and observation.quality >= .56:
+                    self.calibration_ready_frames.append(observation.timestamp)
+                return
+            if not self.surface.accepts_samples(observation.timestamp):
+                return
         if isinstance(self.run, AccuracyRun):
             self.run.consume(observation)
             return
@@ -1152,6 +1232,47 @@ class MainWindow(QMainWindow):
                                 blink=observation.closed, eye_closed=observation.eye_closed,
                                 frame_quality=observation.quality)
 
+    def surface_has_focus(self):
+        surface = self.surface
+        handle = surface.windowHandle()
+        target_screen = handle.screen() if handle else None
+        return surface.isActiveWindow() and target_screen is not None and target_screen.name() == self.screen.name()
+
+    def poll_surface(self, now):
+        surface = self.surface
+        if not self.surface_has_focus():
+            if self.surface_blurred is None:
+                self.surface_blurred = now
+            surface.camera_line = "Нажми на окно, чтобы продолжить."
+            surface.update()
+            if now - self.surface_blurred >= 5:
+                self.abort_surface("Окно калибровки потеряло фокус. Кадры в этот момент не использовались.")
+            return
+        self.surface_blurred = None
+        camera_recent = self.latest is not None and now - self.latest.timestamp < .6
+        camera_message = self.latest.message if camera_recent else "От камеры нет свежих кадров."
+        camera_fps = self.latest.capture_fps if camera_recent else None
+        surface.camera_line = camera_message
+        if camera_fps is not None:
+            surface.camera_line += f"  •  {camera_fps:.0f} кадр/с"
+        if not self.calibration_started:
+            recent = [t for t in self.calibration_ready_frames if now - t <= .85]
+            if len(recent) >= 3 and recent[-1] - recent[0] >= .065:
+                self.calibration_started = True
+            elif now - self.surface_opened >= 6:
+                self.abort_surface("Калибровка ждала видимые глаза. " + camera_message)
+                return
+            else:
+                surface.stage = "Проверка камеры"
+                surface.set_target(None, "Ищу оба глаза. Можно смотреть спокойно и моргать.")
+                return
+        self.advance_run(now)
+
+    def abort_surface(self, reason):
+        self.close_surface()
+        self.calibration_result.setText(reason)
+        self.announce(reason)
+
     def advance_run(self, now):
         run = self.run
         run.tick(now)
@@ -1181,7 +1302,9 @@ class MainWindow(QMainWindow):
         else:
             self.surface.paused = run.paused
             self.surface.stage = run.progress_text
-            self.surface.set_target(run.target, run.message, run.progress)
+            if run.game and run.role == "train":
+                self.surface.stage = f"{GAMES[run.game][0]}  ·  {run.progress_text}"
+            self.surface.set_target(run.target, run.message, run.progress, collected=run.completed)
 
     def update_camera_preview(self, frame):
         if isinstance(frame, QImage) and not frame.isNull():
@@ -1203,6 +1326,7 @@ class MainWindow(QMainWindow):
         device_status = self.camera.fps_control_status if self.camera else ""
         self.camera_status.setText(f"{message} {device_status}".strip())
         self.calibrate_button.setEnabled(bool(active))
+        self.standard_calibration.setEnabled(bool(active))
         if self.current_page == "input" and (self.profile or self.practice_model):
             self.check_keyboard_placement()
         if self.current_page == "setup" and not active:
@@ -1239,10 +1363,13 @@ class MainWindow(QMainWindow):
 def main(argv=None):
     parser = argparse.ArgumentParser(description="АААМоиГлаза")
     parser.add_argument("--no-camera", action="store_true", help="открыть приложение без запуска камеры")
+    parser.add_argument("--games", action="store_true", help="открыть страницу игр и тренировки")
     args = parser.parse_args(argv)
     app = QApplication(sys.argv[:1])
     app.setApplicationName("АААМоиГлаза")
     app.setOrganizationName("AAAMoiGlaza")
     window = MainWindow(camera_enabled=not args.no_camera)
+    if args.games:
+        window.navigate("training")
     window.show()
     return app.exec()
