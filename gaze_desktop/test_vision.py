@@ -7,6 +7,43 @@ import cv2
 import numpy as np
 
 from . import vision
+from .camera_controls import CameraControls
+
+
+class CameraControlTests(unittest.TestCase):
+    def test_driver_priority_and_manual_exposure_restore_the_original_values(self):
+        class Priority:
+            value = 1
+
+            def get(self):
+                return self.value
+
+            def set(self, value):
+                self.value = value
+                return True
+
+        class Exposure:
+            state = (-3, 1)
+
+            def get(self):
+                return self.state
+
+            def set(self, value, flags):
+                self.state = value, flags
+                return True
+
+            def short_value(self):
+                return -5
+
+        priority, exposure = Priority(), Exposure()
+        controls = CameraControls(priority, exposure, priority.get(), exposure.get())
+        self.assertTrue(controls.disable_priority())
+        self.assertEqual(priority.value, 0)
+        self.assertTrue(controls.shorten_exposure())
+        self.assertEqual(exposure.state, (-5, 2))
+        self.assertTrue(controls.restore())
+        self.assertEqual(priority.value, 1)
+        self.assertEqual(exposure.state, (-3, 1))
 
 
 class VisionTests(unittest.TestCase):
@@ -35,6 +72,8 @@ class VisionTests(unittest.TestCase):
 
     def test_bundled_model_and_light_gate(self):
         fixture_path = vision.MODEL_PATH.parents[1] / "test_face.jpg"
+        if not fixture_path.is_file():
+            self.skipTest("Тестовая фотография есть в Git-репозитории, отдельно от пакета приложения.")
         fixture = cv2.imread(str(fixture_path))
         self.assertIsNotNone(fixture)
         pipeline = vision.VisionPipeline()
@@ -142,7 +181,7 @@ class VisionTests(unittest.TestCase):
                 self.assertGreater(observation.capture_fps, 0)
                 self.assertLess(observation.capture_fps, 15)
                 self.assertIsNotNone(observation.features)
-                self.assertIn("свет", observation.message)
+                self.assertIn("мало кадров", observation.message)
             finally:
                 camera.stop()
                 self.assertTrue(camera.wait(2000))

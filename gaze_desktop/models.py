@@ -212,12 +212,15 @@ def _fit_coordinates(points, data, targets, algorithm, mix):
 def evaluate(model: GazeModel, points, screen_size=(1920, 1080), *, hit_box=(.045, .055)) -> dict:
     """Evaluate target medians and within-fixation jitter, weighting fixations equally.
 
-    hit_box is the normalized per-axis tolerance around test targets. It is
-    distinct from measured keyboard hit rate, which requires actual key bounds.
+    hit_box is the normalized per-axis half extent around each test target.
+    Box-radius error is 1 at the nearest edge along the largest error axis.
     """
     points = tuple(points)
     if not points:
         raise ValueError("No control fixations")
+    radii = np.asarray(hit_box, dtype=float)
+    if radii.shape != (2,) or not np.isfinite(radii).all() or np.any(radii <= 0):
+        raise ValueError("Invalid hit box")
     size = np.asarray(screen_size)
     predicted = [model.predict_many(point.frames) for point in points]
     median = np.array([np.median(rows, axis=0) for rows in predicted])
@@ -231,12 +234,20 @@ def evaluate(model: GazeModel, points, screen_size=(1920, 1080), *, hit_box=(.04
         np.sqrt(np.mean(np.sum((rows - xy)**2, axis=1)))
         for rows, xy in zip(predicted, median)
     ]
+    box_error = np.max(np.abs(delta / radii), axis=1)
+    box_jitter = [
+        np.sqrt(np.mean(np.max(np.abs((rows - xy) / radii), axis=1)**2))
+        for rows, xy in zip(predicted, median)
+    ]
     return {
         "count": len(points),
         "mean_px": float(errors.mean()),
         "median_px": float(np.median(errors)),
         "p95_px": float(np.percentile(errors, 95)),
-        "hit_rate": float(np.all(np.abs(delta) <= hit_box, axis=1).mean()),
+        "hit_rate": float(np.mean(box_error <= 1.)),
+        "mean_box_radii": float(box_error.mean()),
+        "p95_box_radii": float(np.percentile(box_error, 95)),
+        "jitter_box_radii": float(np.mean(box_jitter)),
         "jitter_px": float(np.mean(jitter)),
         "jitter_normalized": float(np.mean(normalized_jitter)),
         "errors_px": errors.tolist(),
@@ -254,6 +265,8 @@ class Profile:
     verification: tuple[Point, ...]
     screen_name: str = ""
     previous: Profile | None = None
+    keyboard_bounds: tuple[float, float, float, float] | None = None
+    keyboard_key_size: tuple[float, float] | None = None
 
     @property
     def rollback(self) -> GazeModel | None:
@@ -261,6 +274,20 @@ class Profile:
 
     def reverted(self) -> Profile | None:
         return self.previous
+
+
+def keyboard_geometry(bounds, key_size=None):
+    """Validate screen-normalized keyboard geometry shared by fit and storage."""
+    bounds = _array(bounds, ndim=1)
+    if bounds.shape != (4,):
+        raise ValueError("Не удалось определить область клавиатуры.")
+    origin, extent = bounds[:2], bounds[2:]
+    if np.any(origin < 0) or np.any(extent <= 0) or np.any(origin + extent > 1. + 1e-8):
+        raise ValueError("Клавиатура должна целиком помещаться на экране.")
+    keys = extent / (12., 4.) if key_size is None else _array(key_size, ndim=1)
+    if keys.shape != (2,) or np.any(keys <= 0) or np.any(keys > extent):
+        raise ValueError("Не удалось определить размер клавиш.")
+    return tuple(bounds), tuple(keys)
 
 
 def _model_dict(model: GazeModel) -> dict:
@@ -321,6 +348,8 @@ def _profile_dict(profile: Profile) -> dict:
         "camera_key": profile.camera_key,
         "screen_size": profile.screen_size,
         "screen_name": profile.screen_name,
+        "keyboard_bounds": profile.keyboard_bounds,
+        "keyboard_key_size": profile.keyboard_key_size,
         "model": _model_dict(profile.model),
         "training": [_point_dict(point) for point in profile.training],
         "verification": [_point_dict(point) for point in profile.verification],
@@ -335,9 +364,15 @@ def _read_profile(raw: dict, previous: Profile | None = None) -> Profile:
         raise ValueError("Invalid profile")
     if any(point.frames.shape[1] != len(model.center) for point in training + verification):
         raise ValueError("Invalid profile features")
+    bounds = raw.get("keyboard_bounds")
+    keys = raw.get("keyboard_key_size")
+    if bounds is not None:
+        bounds, keys = keyboard_geometry(bounds, keys)
+    elif keys is not None:
+        raise ValueError("Invalid keyboard profile")
     return Profile(
         raw["camera_key"], tuple(raw["screen_size"]), model, training, verification,
-        raw["screen_name"], previous,
+        raw["screen_name"], previous, bounds, keys,
     )
 
 

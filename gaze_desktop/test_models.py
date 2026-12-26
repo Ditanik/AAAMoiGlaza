@@ -20,10 +20,14 @@ def features(xy, shift=0.):
 def run(calibration, feature_fn=features, seed=84, fps=30):
     rng = np.random.default_rng(seed)
     for frame in range(6000):
+        now = 10. + frame / fps
+        if calibration.paused:
+            calibration.tick(now)
+            continue
         if calibration.target is None:
             break
         measurement = feature_fn(calibration.target) + rng.normal(0., .0006, 10)
-        calibration.consume(measurement, .93, 10. + frame / fps)
+        calibration.consume(measurement, .93, now)
     return calibration
 
 
@@ -49,8 +53,45 @@ class ModelTests(unittest.TestCase):
         displaced[4] = 1.2
         self.assertLess(cal.model.predict(displaced, .95).confidence, .2)
 
+    def test_keyboard_calibration_uses_local_quadrants_and_key_radii(self):
+        bounds = (.16, .64, .72, .29)
+        keys = (.064, .067)
+        baseline = run(Calibration(SCREEN)).to_profile("camera")
+        cal = run(Calibration.for_keyboard(SCREEN, "ridge", bounds, baseline, key_size=keys))
+        self.assertEqual(cal.status, "passed")
+        self.assertEqual((len(cal.training), len(cal.verification)), (9, 5))
+        self.assertEqual(cal.report["scope"], "keyboard")
+        self.assertIn("repeat_center_error_px", cal.report)
+        left, top, width, height = bounds
+        for point in cal.training + cal.verification:
+            x, y = point.xy
+            self.assertTrue(left < x < left + width and top < y < top + height)
+        self.assertFalse({p.xy for p in cal.training} & {p.xy for p in cal.verification})
+        self.assertLess(cal.report["p95_box_radii"], 1.)
+        with tempfile.TemporaryDirectory() as directory:
+            store = ProfileStore(directory)
+            store.save(cal.to_profile("camera"))
+            loaded = store.load("camera", SCREEN)
+            self.assertEqual(loaded.keyboard_bounds, bounds)
+            self.assertEqual(loaded.keyboard_key_size, keys)
+            self.assertIsNone(loaded.reverted().keyboard_bounds)
+            with self.assertRaises(ValueError):
+                Calibration.drift(SCREEN, loaded)
+
+    def test_keyboard_calibration_rejects_near_misses_on_narrow_keys(self):
+        bounds = (.15, .55, .74, .40)
+        cal = Calibration.for_keyboard(SCREEN, "ridge", bounds, key_size=(.042, .07))
+        cal = run(cal, lambda xy: features(xy, .034 if cal.role == "check" else 0.))
+        self.assertEqual(cal.status, "failed")
+        self.assertLess(cal.report["mean_normalized"], .065)
+        self.assertLess(cal.report["hit_rate"], .80)
+        self.assertGreater(cal.report["mean_box_radii"], 1.)
+        with self.assertRaises(ValueError):
+            Calibration.for_keyboard(SCREEN, "ridge", (.80, .60, .40, .25))
+
     def test_failed_checks_are_not_training_points(self):
-        cal = run(Calibration(SCREEN), lambda target: features((.50, .50)))
+        cal = Calibration(SCREEN)
+        cal = run(cal, lambda target: features(target, .09 if cal.role == "check" else 0.))
         self.assertEqual(cal.status, "failed")
         self.assertEqual(len(cal.round_reports), 3)
         self.assertGreater(len(cal.training), 9)
@@ -66,15 +107,19 @@ class ModelTests(unittest.TestCase):
     def test_slow_camera_recovers_from_an_isolated_bad_observation(self):
         slow = Calibration(SCREEN)
         for frame in range(512):
+            now = 10. + frame / 8.
+            if slow.paused:
+                slow.tick(now)
+                continue
             if slow.target is None:
                 break
             row = features(slow.target)
             if frame % 16 == 7:
                 row[1] += .15
             if frame % 16 == 12:
-                slow.consume(None, 0., 10. + frame / 8.)
+                slow.consume(None, 0., now)
             else:
-                slow.consume(row, .90, 10. + frame / 8.)
+                slow.consume(row, .90, now)
         self.assertEqual(slow.status, "passed")
 
     def test_final_center_repeat_rejects_late_drift(self):
@@ -117,6 +162,53 @@ class ModelTests(unittest.TestCase):
         cal.tick(29.)
         cal.tick(38.)
         self.assertEqual(cal.status, "failed")
+
+    def test_slow_stream_counts_available_eye_frames_across_blinks(self):
+        slow = Calibration(SCREEN)
+        for frame in range(650):
+            now = 10. + frame / 6.
+            if slow.paused:
+                slow.tick(now)
+                continue
+            if slow.target is None:
+                break
+            slow.consume(features(slow.target), .95, now, frame % 5 == 3)
+        self.assertEqual(slow.status, "passed")
+        capture = slow.report["capture"]
+        self.assertGreater(capture["counts"]["blink"], 0)
+        self.assertGreater(capture["counts"]["rests"], 0)
+        self.assertEqual(capture["phases"], [
+            {"round": 1, "phase": "train", "collected": 12, "expected": 12},
+            {"round": 1, "phase": "check", "collected": 5, "expected": 5},
+            {"round": 1, "phase": "repeat", "collected": 1, "expected": 1},
+        ])
+
+    def test_manual_pause_preserves_target_without_timeout(self):
+        cal = Calibration(SCREEN)
+        cal.tick(10.)
+        target = cal.target
+        cal.toggle_pause(11.)
+        cal.tick(40.)
+        self.assertTrue(cal.paused)
+        self.assertIsNone(cal.target)
+        self.assertEqual(cal.status, "collecting")
+        cal.toggle_pause(41.)
+        cal.tick(42.)
+        self.assertEqual(cal.target, target)
+        self.assertEqual(cal.diagnostics["paused_seconds"], 30.)
+
+    def test_capture_blocker_explains_stalled_slow_or_occluded_camera(self):
+        frozen = Calibration(SCREEN)
+        frozen.tick(10.)
+        frozen.tick(19.)
+        self.assertEqual(frozen.report["failure_reason"], "no_frames")
+        for fps, blink, reason in ((2, False, "low_fps"), (20, False, "face_gaps"),
+                                   (20, True, "blink_gaps")):
+            cal = Calibration(SCREEN)
+            for frame in range(fps * 20):
+                cal.consume(None, 0., 10. + frame / fps, blink, fps=fps)
+            self.assertEqual(cal.report["failure_reason"], reason)
+            self.assertEqual(cal.report["capture"]["observed_fps"], fps)
 
     def test_explicit_drift_and_rollback_round_trip(self):
         baseline = run(Calibration(SCREEN)).to_profile("camera", "display")

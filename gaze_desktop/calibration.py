@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
-from collections import deque
+from collections import Counter, deque
 from dataclasses import replace
+from statistics import median
 import time
 from uuid import uuid4
 
 import numpy as np
 
-from .models import GazeModel, Point, Profile, evaluate, fit
+from .models import GazeModel, Point, Profile, evaluate, fit, keyboard_geometry
 
 
 _GRID = (
@@ -21,7 +22,7 @@ _POSE_GUIDES = {
     (.56, .54): ("right", "Если удобно, слегка поверни голову вправо и смотри на точку"),
     (.50, .64): ("farther", "Если удобно, сядь чуть дальше и смотри на точку"),
 }
-_FIXATION_CUE = "Смотри на точку, пока круг не заполнится"
+_FIXATION_CUE = "Смотри на точку и моргай как обычно"
 _FIRST_CHECK = ((.24, .26), (.76, .25), (.74, .73), (.26, .72), (.51, .38))
 _CHECK_POOL = (
     (.19, .22), (.81, .80), (.81, .21), (.20, .79), (.48, .57),
@@ -37,11 +38,20 @@ _POSE_GRACE = 1.05
 _STABLE_SECONDS = .72
 _MIN_SAMPLES = 7
 _FIXATION_TIMEOUT = 8.
-_MAX_POINT_RETRIES = 2
+_MAX_POINT_RETRIES = 1
 _MIN_QUALITY = .56
 _MAX_REFINEMENTS = 2
 _MIN_SEPARATION = .047
+_SLOW_FPS = 9.
+_REST_SECONDS = 2.5
 _STABILITY = np.array([.026, .012, .026, .012, .064, .062, .067, .019, .019, .018])
+_CAPTURE_HINTS = {
+    "no_frames": "От камеры нет кадров. Проверь подключение и разрешение доступа.",
+    "low_fps": "Камера передаёт слишком мало кадров. Добавь свет спереди или попробуй другую камеру.",
+    "face_gaps": "Глаза часто пропадали из кадра. Подвинься ближе и проверь свет на экране настройки.",
+    "blink_gaps": "Для проверки не хватило кадров с открытыми глазами. Можно отдохнуть и вернуться позже.",
+    "unstable_fixation": "Камера видит лицо, но оценка взгляда прыгает. Попробуй изменить положение камеры.",
+}
 
 
 def _separate(candidates, excluded, limit):
@@ -72,12 +82,13 @@ class Calibration:
 
     def __init__(
         self, screen_size, algorithm="ridge", baseline=None, targets=None,
-        *, _mode="full", _confirmed=(), _region=None,
+        *, _mode="full", _confirmed=(), _region=None, _keyboard=None,
     ):
         self.screen_size = tuple(screen_size)
         self.algorithm = algorithm
         self.baseline: Profile | None = baseline
         self.mode = _mode
+        self.keyboard_bounds, self.keyboard_key_size = _keyboard if _keyboard else (None, None)
         self.session = uuid4().hex
         self.training: list[Point] = []
         self.verification: list[Point] = []
@@ -100,6 +111,17 @@ class Calibration:
         self._last_frame: float | None = None
         self._last_timestamp: float | None = None
         self._window: deque = deque(maxlen=120)
+        self._frame_steps: deque[float] = deque(maxlen=90)
+        self._camera_rates: deque[float] = deque(maxlen=45)
+        self._counts = Counter()
+        self._point_counts = Counter()
+        self._phase_counts: list[dict] = []
+        self._phase_goal = len(self._phase_targets)
+        self._gap = False
+        self._paused_at: float | None = None
+        self._rest_until: float | None = None
+        self._pause_seconds = 0.
+        self._camera_message = ""
         self._attempt = 0
         self._refinements = 0
         self._used_check_points: list[tuple[float, float]] = []
@@ -109,7 +131,15 @@ class Calibration:
             self._candidate_ready()
 
     @classmethod
+    def for_keyboard(cls, screen_size, algorithm, bounds, baseline=None, *, key_size=None):
+        bounds, keys = keyboard_geometry(bounds, key_size)
+        left, top, width, height = bounds
+        targets = tuple((left + x * width, top + y * height) for x, y in _GRID)
+        return cls(screen_size, algorithm, baseline, targets, _mode="keyboard", _keyboard=(bounds, keys))
+
+    @classmethod
     def repair(cls, screen_size, baseline, xy):
+        cls._require_screen_profile(baseline)
         if len(baseline.model.repairs) >= 6:
             raise ValueError("Накопилось несколько уточнений. Пройди полную калибровку.")
         used = [point.xy for point in (*baseline.training, *baseline.verification)]
@@ -120,12 +150,14 @@ class Calibration:
 
     @classmethod
     def drift(cls, screen_size, baseline):
+        cls._require_screen_profile(baseline)
         # This center sample is explicitly labelled by the user. Startup
         # never applies a correction to an inferred, unconfirmed fixation.
         return cls(screen_size, baseline.model.algorithm, baseline, ((.50, .50),), _mode="drift")
 
     @classmethod
     def personalize(cls, screen_size, baseline, points=None):
+        cls._require_screen_profile(baseline)
         if points is None:
             used = [point.xy for point in (*baseline.training, *baseline.verification)]
             targets = _separate(_PRACTICE_TARGETS, used, 6)
@@ -144,19 +176,128 @@ class Calibration:
             _mode="personalize", _confirmed=points[-16:],
         )
 
+    @staticmethod
+    def _require_screen_profile(profile):
+        if profile.keyboard_bounds is not None:
+            raise ValueError("Этот профиль настроен на область клавиш. Положение клавиатуры уточняется её собственной калибровкой.")
+
+    def _to_local(self, xy):
+        if self.keyboard_bounds is None:
+            return xy
+        left, top, width, height = self.keyboard_bounds
+        return (xy[0] - left) / width, (xy[1] - top) / height
+
+    def _to_screen(self, xy):
+        if self.keyboard_bounds is None:
+            return xy
+        left, top, width, height = self.keyboard_bounds
+        return left + xy[0] * width, top + xy[1] * height
+
+    def _score(self, points):
+        if self.keyboard_key_size is None:
+            return evaluate(self.model, points, self.screen_size)
+        hit_box = tuple(dimension / 2 for dimension in self.keyboard_key_size)
+        return evaluate(self.model, points, self.screen_size, hit_box=hit_box)
+
+    @property
+    def target(self):
+        return None if self.paused else self._target
+
+    @property
+    def paused(self):
+        return self._paused_at is not None
+
+    @property
+    def observed_fps(self):
+        if len(self._frame_steps) >= 3:
+            return 1. / median(self._frame_steps)
+        if self._camera_rates:
+            return float(median(self._camera_rates))
+        return None
+
+    @property
+    def progress_text(self):
+        if self.paused:
+            return "Пауза · пробел или щелчок, чтобы продолжить"
+        title = {"train": "Сбор", "check": "Проверка", "repeat": "Повтор в центре"}.get(self.role, "")
+        index = min(self._phase_goal, len(self._phase_points) + (self._target is not None))
+        if not title:
+            return ""
+        fps = self.observed_fps
+        gentle = " · медленная камера" if fps is not None and fps < _SLOW_FPS else ""
+        return f"{title} {index}/{self._phase_goal} · круг {self._refinements + 1}{gentle}"
+
+    @property
+    def diagnostics(self):
+        phases = list(self._phase_counts)
+        if self.role in {"train", "check", "repeat"} and self._target is not None:
+            phases.append(self._phase_status())
+        fps = self.observed_fps
+        paused_for = self._pause_seconds
+        if self.paused and self.started_at is not None:
+            paused_for += max(0., self.started_at + self.elapsed_seconds - self._paused_at)
+        return {
+            "observed_fps": round(fps, 1) if fps is not None else None,
+            "camera_fps": round(float(median(self._camera_rates)), 1) if self._camera_rates else None,
+            "counts": dict(self._counts),
+            "phases": phases,
+            "active_seconds": round(max(0., self.elapsed_seconds - paused_for), 2),
+            "paused_seconds": round(paused_for, 2),
+            "camera_message": self._camera_message,
+        }
+
+    def _phase_status(self):
+        return {
+            "round": self._refinements + 1, "phase": self.role,
+            "collected": len(self._phase_points), "expected": self._phase_goal,
+        }
+
     def _next_target(self):
-        self.target = self._phase_targets.popleft() if self._phase_targets else None
+        self._target = self._phase_targets.popleft() if self._phase_targets else None
         self._target_since = self._last_timestamp
         self._window.clear()
+        self._last_frame = None
+        self._gap = False
+        self._point_counts.clear()
         self._attempt = 0
         self.progress = 0.
         if self.target is not None:
             self.message = self._target_cue()[1]
 
+    def toggle_pause(self, timestamp=None):
+        if self.status != "collecting":
+            return
+        now = time.monotonic() if timestamp is None else timestamp
+        if self.paused:
+            self._resume(now)
+        else:
+            self._pause(now)
+
+    def _pause(self, now, duration=None):
+        self._paused_at = now
+        self._rest_until = now + duration if duration is not None else None
+        self._counts["rests"] += 1
+        self._window.clear()
+        self._gap = False
+        self._last_frame = None
+        self.progress = 0.
+        self.message = (
+            "Дай глазам отдохнуть. Калибровка скоро продолжится."
+            if duration is not None else "Дай глазам отдохнуть. Продолжи, когда будешь готов."
+        )
+
+    def _resume(self, now):
+        self._pause_seconds += max(0., now - self._paused_at)
+        self._paused_at = None
+        self._rest_until = None
+        self._target_since = now
+        self._point_counts.clear()
+        self.message = self._target_cue()[1]
+
     def _target_cue(self):
         if self.role == "train":
             return self._pose_guides.get(self.target, ("", _FIXATION_CUE))
-        return "", "Сядь как обычно и смотри на точку до заполнения круга"
+        return "", "Сядь как обычно, смотри на точку и моргай свободно"
 
     def tick(self, timestamp=None):
         """Advance wall-clock time even when the camera delivers no frames."""
@@ -166,66 +307,113 @@ class Calibration:
         if self.started_at is None:
             self.started_at = now
         self.elapsed_seconds = max(self.elapsed_seconds, now - self.started_at)
+        if self.paused:
+            if self._rest_until is not None and now >= self._rest_until:
+                self._resume(now)
+            return
         if self._target_since is None:
             self._target_since = now
         if now - self._target_since < _FIXATION_TIMEOUT:
             return
-        if self._attempt >= _MAX_POINT_RETRIES:
-            self.failure_reason = "fixation_timeout"
-            self._finish(False, "Не удалось удержать точку. Проверь камеру и освещение, затем попробуй ещё раз.")
+        reason = self._capture_problem(now)
+        fps = self.observed_fps
+        if self._attempt >= _MAX_POINT_RETRIES or reason == "no_frames" or (fps is not None and fps < 3.):
+            self.failure_reason = reason
+            self._finish(False, _CAPTURE_HINTS[reason])
             return
         self._attempt += 1
+        self._counts["extensions"] += 1
         self._target_since = now
         self._window.clear()
         self.progress = 0.
-        self.message = "Ещё немного. Смотри на точку и держи голову спокойно."
+        self.message = _CAPTURE_HINTS[reason]
 
-    def consume(self, features, quality, timestamp, blink=False):
-        if self.status != "collecting" or self.target is None:
+    def _capture_problem(self, now):
+        counts = self._point_counts
+        if not counts["delivered"] or self._last_timestamp is None or now - self._last_timestamp > 1.25:
+            return "no_frames"
+        fps = self.observed_fps
+        if fps is not None and fps < 5.:
+            return "low_fps"
+        if counts["blink"] > max(counts["missing"], counts["valid"] / 2.):
+            return "blink_gaps"
+        if counts["missing"] > max(2, counts["valid"] / 2.):
+            return "face_gaps"
+        return "unstable_fixation"
+
+    def _count(self, field):
+        self._counts[field] += 1
+        self._point_counts[field] += 1
+
+    def consume(self, features, quality, timestamp, blink=False, *, camera_message="", fps=None):
+        if self.status != "collecting":
             return
         if self._last_timestamp is not None and timestamp <= self._last_timestamp:
             return
+        if self._last_timestamp is not None:
+            interval = timestamp - self._last_timestamp
+            if .01 <= interval <= 2.:
+                self._frame_steps.append(interval)
+        if fps is not None and np.isfinite(fps) and fps > 0.:
+            self._camera_rates.append(fps)
         self._last_timestamp = timestamp
+        if not self.paused:
+            self._count("delivered")
         self.tick(timestamp)
+        if self.status != "collecting" or self.target is None:
+            return
         grace = _POSE_GRACE if self._target_cue()[0] else _TIMING_GRACE
-        if self.status != "collecting" or timestamp - self._target_since < grace:
+        if timestamp - self._target_since < grace:
+            self._count("settling")
             return
         if blink:
-            self._window.clear()
-            self.progress = 0.
-            self.message = "Снова посмотри на точку"
+            self._count("blink")
+            self._gap = True
             return
         if features is None or not np.isfinite(quality) or quality < _MIN_QUALITY:
-            if self._last_frame is None or timestamp - self._last_frame > .30:
-                self._window.clear()
-                self.progress = 0.
-                self.message = "Лицо должно быть хорошо видно."
+            self._count("missing")
+            if camera_message:
+                self._camera_message = camera_message
+            self._gap = True
+            if self._last_frame is None or timestamp - self._last_frame > .70:
+                self.message = camera_message or "Проверь, что камера видит оба глаза"
             return
         features = np.asarray(features, dtype=float)
         if features.ndim != 1 or len(features) < 2 or not np.isfinite(features).all():
+            self._count("missing")
+            self._gap = True
             return
-        if self._last_frame is not None and timestamp - self._last_frame > .30:
+        self._count("valid")
+        step = median(self._frame_steps) if self._frame_steps else 1. / 30.
+        interval = timestamp - self._last_frame if self._last_frame is not None else 0.
+        if interval > min(.85, max(.42, 2.6 * step)):
             self._window.clear()
+        evidence = min(interval, 1.25 * step) if self._window and not self._gap else 0.
+        self._gap = False
         self._last_frame = timestamp
-        self._window.append((timestamp, features))
-        while len(self._window) > _MIN_SAMPLES and timestamp - self._window[1][0] >= _STABLE_SECONDS:
+        self._window.append((timestamp, features, evidence))
+        while len(self._window) > 1 and timestamp - self._window[0][0] > 3.0:
             self._window.popleft()
+        span = sum(entry[2] for entry in self._window) - self._window[0][2]
+        while len(self._window) > _MIN_SAMPLES and span - self._window[1][2] >= _STABLE_SECONDS:
+            self._window.popleft()
+            span -= self._window[0][2]
         limits = _STABILITY if len(features) == len(_STABILITY) else .035
-        rows = np.array([row for _, row in self._window])
-        span = timestamp - self._window[0][0]
-        self.progress = min(1., span / _STABLE_SECONDS)
+        rows = np.array([row for _, row, _ in self._window])
+        self.progress = min(1., span / _STABLE_SECONDS, len(rows) / _MIN_SAMPLES)
         self.message = self._target_cue()[1]
         if span >= _STABLE_SECONDS and len(rows) >= _MIN_SAMPLES:
-            median = np.median(rows, axis=0)
-            clean = rows[np.all(np.abs(rows - median) <= limits, axis=1)]
+            center = np.median(rows, axis=0)
+            clean = rows[np.all(np.abs(rows - center) <= limits, axis=1)]
             spread = np.ptp(np.percentile(clean, (15, 85), axis=0), axis=0) if len(clean) else np.inf
             if len(clean) >= max(_MIN_SAMPLES, .78 * len(rows)) and np.all(spread <= limits):
                 self._capture(clean)
             else:
                 # Keep the moving window after a brief detector jump. A
                 # single noisy frame must not restart a slow camera's streak.
+                self._count("unstable_windows")
                 self.progress = .5
-                self.message = "Задержи взгляд на точке"
+                self.message = "Дай взгляду остановиться на точке. Моргай свободно."
 
     def _capture(self, frames):
         point = Point(
@@ -235,7 +423,10 @@ class Calibration:
         self.completed += 1
         self._next_target()
         if self.target is not None:
+            if self.observed_fps is not None and self.observed_fps < _SLOW_FPS and self.completed % 6 == 0:
+                self._pause(self._last_timestamp, _REST_SECONDS)
             return
+        self._phase_counts.append(self._phase_status())
         if self.role == "train":
             self.training.extend(self._phase_points)
             self._candidate_ready()
@@ -253,27 +444,32 @@ class Calibration:
                 offset = point.xy - base.model.predict_many(point.median, clipped=False)[0]
                 bias = np.asarray(base.model.bias) + offset
                 if np.any(np.abs(offset) > .12) or np.any(np.abs(bias) > .16):
-                    self._finish(False, "Смещение слишком велико. Пройди полную калибровку.")
+                    self.failure_reason = "large_drift"
+                    self._finish(False, "Взгляд сместился слишком далеко для быстрой поправки центра.")
                     return
                 self.model = base.model.shifted(offset)
             elif self.mode == "repair":
                 predicted = base.model.predict_many([point.median for point in self.training])
                 offset = np.median(np.array([point.xy for point in self.training]) - predicted, axis=0)
                 if np.any(np.abs(offset) > .14):
-                    self._finish(False, "В этой области слишком большое смещение. Пройди полную калибровку.")
+                    self.failure_reason = "large_drift"
+                    self._finish(False, "В этой области слишком большое смещение для локальной поправки.")
                     return
                 center = np.clip(self._region - offset, 0., 1.)
                 self.model = base.model.repaired(center, offset)
             else:
                 self.model = fit(self._fit_points(), self.algorithm)
         except (ValueError, np.linalg.LinAlgError):
-            self._finish(False, "Не хватило стабильных точек. Попробуй пройти калибровку ещё раз.")
+            self.failure_reason = "model_fit"
+            self._finish(False, "Из собранных точек не получилась устойчивая оценка взгляда.")
             return
         self.role = "check"
         self.message = "Проверим, как взгляд попадает в новые точки"
         self._phase_targets = deque(self._check_targets())
+        self._phase_goal = len(self._phase_targets)
         self._next_target()
         if self.target is None:
+            self.failure_reason = "insufficient_checks"
             self._finish(False, "Не удалось подобрать контрольные точки.")
 
     def _fit_points(self):
@@ -292,10 +488,11 @@ class Calibration:
             occupied.extend(point.xy for point in self.baseline.verification)
         if self.mode == "drift":
             occupied.append((.50, .50))
+        occupied = [self._to_local(xy) for xy in occupied]
         remaining = list(_FIRST_CHECK + _CHECK_POOL)
         if self._region is not None:
             remaining = (
-                _near(self._region)[2:] + list(_FIRST_CHECK) + list(_CHECK_POOL)
+                _near(self._to_local(self._region))[2:] + remaining
             )
         candidates = _separate(remaining, occupied, len(remaining))
         # Fill the quadrants before spending extra checks on a weak region.
@@ -306,35 +503,50 @@ class Calibration:
                     chosen.append(xy)
                     break
         extras = [xy for xy in candidates if xy not in chosen]
-        return chosen + extras[:(3 if self.mode != "full" else 1)]
+        return [self._to_screen(xy) for xy in chosen + extras[:(1 if self.mode in {"full", "keyboard"} else 3)]]
 
     def _review(self):
         self.verification = self._phase_points
         self._used_check_points.extend(point.xy for point in self.verification)
-        if len(self.verification) < 4 or _covers(self.verification) < 3:
+        quadrants = {(x > .5, y > .5) for x, y in map(self._to_local, (p.xy for p in self.verification))}
+        required_quadrants = 4 if self.mode == "keyboard" else 3
+        if len(self.verification) < 4 or len(quadrants) < required_quadrants:
+            self.failure_reason = "insufficient_checks"
             self._finish(False, "Не хватило независимых точек для проверки.")
             return
-        self.report = evaluate(self.model, self.verification, self.screen_size)
+        self.report = self._score(self.verification)
         self.round_reports.append(self.report)
         self.report["seconds"] = self.elapsed_seconds
         self.report["rounds"] = len(self.round_reports)
-        acceptable = self._passes_fine_check(self.report)
-        if self.mode != "full":
+        acceptable = (
+            self._passes_keyboard_check(self.report) if self.mode == "keyboard"
+            else self._passes_fine_check(self.report)
+        )
+        if self.mode not in {"full", "keyboard"}:
             self._review_update(acceptable)
             return
         if acceptable:
             self.role = "repeat"
             self._phase_points = []
-            self._phase_targets = deque(((.50, .50),))
+            self._phase_targets = deque((self._to_screen((.50, .50)),))
+            self._phase_goal = 1
             self._next_target()
             return
-        if self.report["jitter_normalized"] > .075:
+        if self.mode == "keyboard":
+            unstable = self.report["jitter_box_radii"] > .95
+            distant = self.report["mean_box_radii"] > 2.2 or self.report["p95_box_radii"] > 4.
+            max_refinements = 1
+        else:
+            unstable = self.report["jitter_normalized"] > .075
+            distant = self.report["mean_normalized"] > .17 or self.report["p95_normalized"] > .26
+            max_refinements = _MAX_REFINEMENTS
+        if unstable:
             self.failure_reason = "unstable"
-            self._finish(False, "Взгляд слишком скачет. Подвинься ближе, выровняй свет и попробуй снова.")
+            self._finish(False, "На контрольных точках положение взгляда сильно скачет. Проверь свет и расстояние до камеры.")
             return
-        if self._refinements >= _MAX_REFINEMENTS:
+        if distant or self._refinements >= max_refinements:
             self.failure_reason = "spatial_accuracy"
-            self._finish(False, "Точности пока не хватает. Попробуй сесть ближе и пройти калибровку заново.")
+            self._finish(False, "Камера видит взгляд, но его положение не совпало с контрольными точками. Проверь измерения в лаборатории.")
             return
         self._refine()
 
@@ -348,17 +560,32 @@ class Calibration:
             and report["jitter_normalized"] <= .042
         )
 
+    @staticmethod
+    def _passes_keyboard_check(report):
+        return (
+            report["count"] >= 5
+            and report["hit_rate"] >= .80
+            and report["mean_box_radii"] <= .72
+            and report["p95_box_radii"] <= 1.40
+            and report["jitter_box_radii"] <= .50
+        )
+
     def _review_repeat(self):
-        repeat = evaluate(self.model, self._phase_points, self.screen_size)
+        repeat = self._score(self._phase_points)
         self.report["seconds"] = self.elapsed_seconds
         self.report["repeat_center_error_px"] = repeat["mean_px"]
         self.report["repeat_center_jitter_px"] = repeat["jitter_px"]
-        stable = repeat["hit_rate"] == 1. and repeat["jitter_normalized"] <= .042
+        if self.mode == "keyboard":
+            self.report["repeat_center_error_box_radii"] = repeat["mean_box_radii"]
+            self.report["repeat_center_jitter_box_radii"] = repeat["jitter_box_radii"]
+            stable = repeat["hit_rate"] == 1. and repeat["jitter_box_radii"] <= .50
+        else:
+            stable = repeat["hit_rate"] == 1. and repeat["jitter_normalized"] <= .042
         if not stable:
             self.failure_reason = "repeat_center"
         self._finish(
             stable, "Калибровка готова" if stable else
-            "В центре экрана точность не подтвердилась. Проверь положение камеры и пройди калибровку заново.",
+            "Взгляд сместился к концу проверки. Проверь, устойчиво ли стоит камера.",
         )
 
     def _review_update(self, acceptable):
@@ -391,6 +618,8 @@ class Calibration:
         if self.mode == "repair":
             improves = self._repair_improves(current)
         accept = acceptable and improves and preserves_prior
+        if not accept:
+            self.failure_reason = "update_rejected"
         self._finish(
             accept, "Изменение прошло проверку" if accept
             else "Точность не улучшилась. Сохранена прежняя настройка.",
@@ -419,25 +648,40 @@ class Calibration:
         rank = np.argsort(self.report["errors_px"])[::-1]
         weak = [self.verification[i].xy for i in rank[:2]]
         self._region = weak[0]
-        occupied = self._used_check_points + [point.xy for point in self.training]
-        candidates = [xy for pair in zip(*map(_near, weak)) for xy in pair]
+        occupied = [self._to_local(xy) for xy in self._used_check_points]
+        occupied.extend(self._to_local(point.xy) for point in self.training)
+        candidates = [xy for pair in zip(*(_near(self._to_local(xy)) for xy in weak)) for xy in pair]
         targets = _separate(candidates, occupied, 3)
         if not targets:
-            self._finish(False, "Для этой области лучше пройти полную калибровку заново.")
+            self.failure_reason = "insufficient_checks"
+            self._finish(False, "Для этой области закончились новые точки проверки.")
             return
         self._refinements += 1
         self.role = "train"
         self.message = "Добавим несколько точек там, где взгляд сбился"
         self._phase_points = []
-        self._phase_targets = deque(targets)
+        self._phase_targets = deque(map(self._to_screen, targets))
+        self._phase_goal = len(targets)
         self._next_target()
 
     def _finish(self, passed, message):
         if not passed and self.failure_reason:
             self.report["failure_reason"] = self.failure_reason
+        self.report["capture"] = self.diagnostics
+        self.report["scope"] = "keyboard" if self.mode == "keyboard" else "screen"
+        if self.keyboard_bounds is not None:
+            self.report["keyboard_bounds"] = self.keyboard_bounds
+            self.report["keyboard_key_size"] = self.keyboard_key_size
+        keys = ("count", "median_px", "p95_px", "hit_rate", "jitter_px")
+        if self.mode == "keyboard":
+            keys += ("mean_box_radii", "p95_box_radii", "jitter_box_radii")
+        self.report["checks"] = [
+            {key: block[key] for key in keys} for block in self.round_reports
+        ]
+        self.report["seconds"] = self.elapsed_seconds
         self.status = "passed" if passed else "failed"
         self.role = "complete"
-        self.target = None
+        self._target = None
         self.progress = float(passed)
         self.message = message
         self._window.clear()
@@ -456,4 +700,5 @@ class Calibration:
         return Profile(
             camera_key, self.screen_size, self.model, tuple(self._fit_points()),
             tuple(self.verification), screen_name, previous,
+            self.keyboard_bounds, self.keyboard_key_size,
         )

@@ -1,7 +1,7 @@
 import argparse
 import json
 import time
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 
 import numpy as np
 
@@ -35,7 +35,7 @@ def typing_metrics(reference, entered, elapsed, corrections):
     }
 
 
-def algorithms(training, checks, screen_size):
+def algorithms(training, checks, screen_size, *, hit_box=(.045, .055)):
     """Fit once per method on the same training fixations and score held-out blocks."""
     partitions = defaultdict(list)
     for point in checks:
@@ -53,8 +53,8 @@ def algorithms(training, checks, screen_size):
         fit_ms = (time.perf_counter() - started) * 1000
         results[algorithm] = {
             "fit_ms": round(fit_ms, 2),
-            "all": evaluate(model, checks, screen_size),
-            "pose": {pose: evaluate(model, block, screen_size)
+            "all": evaluate(model, checks, screen_size, hit_box=hit_box),
+            "pose": {pose: evaluate(model, block, screen_size, hit_box=hit_box)
                      for pose, block in partitions.items()},
         }
     return results
@@ -67,19 +67,57 @@ class RuntimeMetrics:
     def record(self, observation, now):
         self.samples.append((observation.fps, observation.processing_ms,
                              max(0, now - observation.timestamp) * 1000,
-                             observation.features is not None, observation.latency_ms))
+                             observation.features is not None, observation.latency_ms,
+                             observation.capture_fps if observation.capture_fps is not None else np.nan))
 
     def values(self):
         if not self.samples:
             return {}
-        fps, processing, delivery, valid, worker_latency = np.array(self.samples).T
-        return {
+        fps, processing, delivery, valid, worker_latency, capture = np.array(self.samples).T
+        values = {
             "fps_median": round(float(np.median(fps)), 1),
             "processing_ms_median": round(float(np.median(processing)), 1),
             "processing_ms_p95": round(float(np.percentile(processing, 95)), 1),
             "capture_to_worker_ms_p95": round(float(np.percentile(worker_latency, 95)), 1),
             "capture_to_ui_ms_p95": round(float(np.percentile(delivery, 95)), 1),
             "valid_frames_pct": round(float(np.mean(valid) * 100), 1),
+        }
+        measured_capture = capture[np.isfinite(capture)]
+        if measured_capture.size:
+            values["capture_fps_median"] = round(float(np.median(measured_capture)), 1)
+            values["capture_fps_p10"] = round(float(np.percentile(measured_capture, 10)), 1)
+        return values
+
+
+class CameraCheck:
+    duration = 6.0
+
+    def __init__(self, now):
+        self.started = now
+        self.runtime = RuntimeMetrics()
+        self.statuses = Counter()
+        self.frame_size = None
+        self.last_capture = None
+        self.frame_count = 0
+        self.max_gap_ms = 0.0
+
+    def record(self, observation, now):
+        self.runtime.record(observation, now)
+        self.statuses[observation.message] += 1
+        self.frame_size = observation.capture_size or self.frame_size
+        self.frame_count += 1
+        if self.last_capture is not None:
+            self.max_gap_ms = max(self.max_gap_ms, 1000 * (observation.timestamp - self.last_capture))
+        self.last_capture = observation.timestamp
+
+    def report(self, now):
+        elapsed = max(.01, now - self.started)
+        result = self.runtime.values()
+        return {
+            "source": "camera_diagnostic", "seconds": round(elapsed, 2),
+            "frames": self.frame_count, "delivered_fps": round(self.frame_count / elapsed, 1),
+            "capture_size": self.frame_size, "longest_gap_ms": round(self.max_gap_ms, 1),
+            "frame_status_counts": dict(self.statuses.most_common()), **result,
         }
 
 
@@ -118,6 +156,7 @@ def main():
                          help="воспроизводимые искусственные признаки без камеры")
     sources.add_argument("--camera", type=int, help="индекс камеры начиная с нуля")
     sources.add_argument("--fixture", help="видео для замера скорости обработки")
+    parser.add_argument("--stable-fps", action="store_true", help="при замере камеры проверить режим высокой частоты")
     parser.add_argument("--seconds", type=float, default=5.0)
     args = parser.parse_args()
     if not 1 <= args.seconds <= 60:
@@ -128,7 +167,7 @@ def main():
     elif args.fixture:
         report = fixture_performance(args.fixture, args.seconds)
     else:
-        report = camera_performance(args.camera, args.seconds)
+        report = camera_performance(args.camera, args.seconds, stable_fps=args.stable_fps)
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return int(bool(report.get("error")))
 
@@ -175,14 +214,14 @@ def fixture_performance(path, seconds):
     }
 
 
-def camera_performance(index, seconds):
+def camera_performance(index, seconds, *, stable_fps=False):
     import psutil
     from PyQt6.QtCore import QCoreApplication
 
     from .vision import Camera
 
     app = QCoreApplication.instance() or QCoreApplication([])
-    worker = Camera(index)
+    worker = Camera(index, stable_fps=True) if stable_fps else Camera(index)
     process = psutil.Process()
     runtime = RuntimeMetrics()
     started = time.monotonic()
@@ -212,6 +251,7 @@ def camera_performance(index, seconds):
         return {"source": "camera", "error": worker.error or "Камера не доставила кадры"}
     return {
         "source": "camera", "frames": len(runtime.samples), "startup_seconds": round(started_measuring - started, 2),
+        "fps_control": worker.fps_control_status, "fps_control_mode": worker.fps_control_mode,
         **runtime.values(), "cpu_pct_process": cpu, "rss_mib": round(rss / 1024**2, 1),
     }
 

@@ -1,5 +1,6 @@
 """Verify selection and external-input state without a camera or OS injection."""
 
+import math
 import os
 import unittest
 from unittest.mock import patch
@@ -89,6 +90,8 @@ class TypingTests(unittest.TestCase):
             self.view.observe(None, 0.9, 4.6 + 0.05 * offset, eye_closed=(True, False))
         self.view.observe(None, 0.0, 4.95)
         self.view.observe(target, 0.94, 5.0)
+        self.assertEqual(self.view.text_edit.toPlainText(), "")
+        self.view.observe(target, 0.94, 5.05)
         self.assertEqual(self.view.text_edit.toPlainText(), "й")
 
     def test_word_suggestion_undo_and_emergency_pause(self):
@@ -104,61 +107,73 @@ class TypingTests(unittest.TestCase):
         self.view.accept_token("а")
         self.assertEqual(self.view.text_edit.toPlainText(), "пр")
 
-    def scan_frames(self, start, frames, *, closed=False, quality=0.93):
-        for offset in range(frames):
-            self.view.observe(None, quality, start + 0.05 * offset, eye_closed=(closed, False))
+    def gesture_stream(self, target, fps, start, duration):
+        begin, end = 0.6, 0.6 + duration
+        for sample in range(math.ceil((end + 0.35) * fps)):
+            offset = sample / fps
+            closed = begin <= offset < end
+            self.view.observe(None if closed else target, 0.93, start + offset,
+                              blink=closed, frame_quality=0.93)
 
-    def test_scanning_freezes_at_blink_and_can_enter_a_letter_without_coordinates(self):
-        self.view.set_method("scan")
+    def test_deliberate_blink_and_natural_blinks_at_multiple_frame_rates(self):
+        self.view.set_method("gesture")
         self.application.processEvents()
-        selected = []
-        self.view.selection_committed.connect(lambda action, source: selected.append((action, source)))
-        self.scan_frames(1.0, 23)
-        self.assertEqual(self.view.scan_key.token, "group:йцуке")
-        self.scan_frames(2.15, 7, closed=True)
-        self.assertEqual(self.view.scan_key.token, "group:йцуке")
-        self.scan_frames(2.50, 1)
+        target = self.position("char:й")
+        for fps in (7.5, 15, 30):
+            with self.subTest(fps=fps):
+                self.view.text_edit.clear()
+                self.view.reset_gaze()
+                for index, natural in enumerate((0.10, 0.15, 0.18)):
+                    self.gesture_stream(target, fps, 1.0 + index * 2, natural)
+                    self.assertEqual(self.view.text_edit.toPlainText(), "")
+                self.gesture_stream(target, fps, 7.0, 0.50)
+                self.assertEqual(self.view.text_edit.toPlainText(), "й")
+                self.gesture_stream(target, fps, 9.0, 0.48)
+                self.assertEqual(self.view.text_edit.toPlainText(), "йй")
+
+    def test_one_missing_closed_frame_and_delayed_gaze_recovery_at_low_fps(self):
+        self.view.set_method("gesture")
         self.application.processEvents()
-        self.assertEqual(self.view.group, "йцуке")
-        self.assertIsNone(self.view.scan_key)
-        self.scan_frames(2.55, 2)
-        self.scan_frames(2.65, 7, closed=True)
-        self.scan_frames(3.0, 1)
+        target = self.position("char:й")
+        for index in range(14):
+            point, quality, closed = target, 0.91, False
+            if 8 <= index < 12:
+                point, closed = None, True
+            if index == 9:
+                point, quality, closed = None, 0.0, False
+            if index == 12:
+                point = None
+            self.view.observe(point, quality, 1.0 + index / 7.5, blink=closed, frame_quality=quality)
         self.assertEqual(self.view.text_edit.toPlainText(), "")
-        self.scan_frames(3.05, 32)
-        self.assertEqual(self.view.scan_key.token, "char:ц")
-        self.scan_frames(4.65, 7, closed=True)
-        self.scan_frames(5.0, 1)
-        self.assertEqual(self.view.text_edit.toPlainText(), "ц")
-        self.assertEqual(selected, [("ц", "scan")])
+        self.view.observe(target, 0.91, 1.0 + 14 / 7.5, frame_quality=0.91)
+        self.assertEqual(self.view.text_edit.toPlainText(), "й")
 
-    def test_scanning_ignores_short_blinks_and_loses_pending_selection_on_dropouts_or_pause(self):
-        self.view.set_method("scan")
+    def test_long_loss_or_gaze_jump_cannot_confirm_pending_key(self):
+        self.view.set_method("gesture")
         self.application.processEvents()
-        self.scan_frames(1.0, 11)
-        self.assertEqual(self.view.scan_key.token, "group:йцуке")
-        self.scan_frames(1.55, 2, closed=True)
-        self.scan_frames(1.65, 1)
-        self.assertIsNone(self.view.group)
-        self.scan_frames(1.70, 10)
-        self.scan_frames(2.20, 6, closed=True)
-        self.scan_frames(2.50, 1, quality=0)
-        self.scan_frames(2.55, 7)
-        self.assertIsNone(self.view.group)
+        target = self.position("char:й")
+        neighbor = self.position("char:ц")
+        for start, lost in ((1.0, True), (5.0, False)):
+            self.fixate(target, start)
+            for offset in range(7):
+                self.view.observe(None, 0.92, start + 0.60 + offset * 0.05, blink=True, frame_quality=0.92)
+            first = start + (1.3 if lost else 0.95)
+            self.view.observe(target, 0.92, first, frame_quality=0.92)
+            self.view.observe(target if lost else neighbor, 0.92, first + 0.13, frame_quality=0.92)
+            self.assertEqual(self.view.text_edit.toPlainText(), "")
+
+    def test_app_pause_cancels_pending_blink(self):
+        self.view.set_method("gesture")
+        self.application.processEvents()
+        target = self.position("char:й")
+        self.fixate(target, 1.0)
+        for offset in range(7):
+            self.view.observe(None, 0.91, 1.60 + offset * 0.05, blink=True, frame_quality=0.91)
         self.view.emergency_stop()
-        self.scan_frames(3.0, 15)
-        self.scan_frames(3.75, 7, closed=True)
-        self.scan_frames(4.10, 1)
-        self.assertIsNone(self.view.group)
-        self.assertIsNone(self.view.scan_key)
-        self.assertTrue(self.view.paused)
-
-    def test_scanning_excludes_destructive_and_external_keys(self):
-        self.view.set_method("scan")
-        self.application.processEvents()
-        options = [key.token for key in self.view._scan_targets()]
-        self.assertTrue(set(("pause", "char: ", "backspace", "undo")).issubset(options))
-        self.assertFalse(set(("pin", "send", "clear")).intersection(options))
+        self.view.set_paused(False)
+        self.view.observe(target, 0.92, 1.95, frame_quality=0.92)
+        self.view.observe(target, 0.92, 2.0, frame_quality=0.92)
+        self.assertEqual(self.view.text_edit.toPlainText(), "")
 
 
 class _Backend:

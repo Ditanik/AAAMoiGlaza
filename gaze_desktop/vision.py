@@ -3,18 +3,21 @@
 from __future__ import annotations
 
 from collections import deque
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 import logging
 import math
 from pathlib import Path
 import sys
-from threading import Condition, Thread
+from threading import Condition, Event, Thread
 import time
 
 import cv2
 import numpy as np
 from PyQt6.QtCore import QThread
 from PyQt6.QtGui import QImage
+
+from .camera_controls import dshow_controls
 
 
 MODEL_PATH = Path(__file__).resolve().parents[1] / "aaaglaza" / "models" / "face_landmarker.task"
@@ -242,12 +245,16 @@ class VisionPipeline:
 class Camera(QThread):
     """Camera reader and analysis worker sharing a one-frame mailbox."""
 
-    def __init__(self, index: int, parent=None):
+    def __init__(self, index: int, parent=None, *, stable_fps=False):
         super().__init__(parent)
         self.index = index
         self.status = "Подключаем камеру"
         self.error: str | None = None
         self.preview = True
+        self.stable_fps = stable_fps
+        self.fps_control_status = ""
+        self.fps_control_mode = "off"
+        self._driver_settings_requested = Event()
         self._observation: Observation | None = None
         self._changed = Condition()
         self._pending: tuple[float, np.ndarray, float | None] | None = None
@@ -261,20 +268,63 @@ class Camera(QThread):
         with self._changed:
             self._changed.notify_all()
 
+    def request_driver_settings(self):
+        if sys.platform == "win32" and self.isRunning():
+            self._driver_settings_requested.set()
+
+    def _mode(self, name, message):
+        self.fps_control_mode, self.fps_control_status = name, message
+
     def _capture(self):
         cap = None
         failure = None
+        scope = ExitStack()
+        controls = None
+        trial = None
+        trial_finished = False
         try:
+            if self.stable_fps:
+                try:
+                    controls = scope.enter_context(dshow_controls(self.index))
+                except (OSError, ValueError):
+                    _LOG.exception("Camera exposure controls unavailable")
+                if controls and (controls.initial_priority == 1 or controls.initial_exposure is not None):
+                    self._mode("monitoring", "Проверяю частоту захвата.")
+                else:
+                    self._mode("unsupported", "Драйвер не дал приложению изменить выдержку. Проверь настройки драйвера.")
+                    trial_finished = True
             cap = cv2.VideoCapture()
             backend = cv2.CAP_DSHOW if sys.platform == "win32" else cv2.CAP_ANY
             if not cap.open(self.index, backend):
                 raise RuntimeError(f"Камера {self.index + 1} недоступна. Проверь подключение и разрешения.")
+            if self.stable_fps and backend == cv2.CAP_DSHOW:
+                # The driver still chooses a supported resolution and delivered rate.
+                cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
             cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
             cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+            if self.stable_fps and backend == cv2.CAP_DSHOW:
+                cap.set(cv2.CAP_PROP_FPS, 30)
             cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
             arrivals = deque(maxlen=96)
+            brightness = deque(maxlen=30)
             last_frame = time.monotonic()
             while not self.isInterruptionRequested():
+                if self._driver_settings_requested.is_set():
+                    self._driver_settings_requested.clear()
+                    if controls and not controls.restore():
+                        self._mode("restore_failed", "Драйвер не подтвердил восстановление выдержки.")
+                    trial_finished = True
+                    try:
+                        opened = cap.set(cv2.CAP_PROP_SETTINGS, 0)
+                    except cv2.error:
+                        opened = False
+                    if opened:
+                        self._mode("manual", "Панель настроек запрошена у драйвера.")
+                    elif self.fps_control_mode != "restore_failed":
+                        self._mode("unsupported", "Драйвер не предоставил окно настроек.")
+                    arrivals.clear()
+                    brightness.clear()
+                    last_frame = time.monotonic()
                 ok, frame = cap.read()
                 now = time.monotonic()
                 if ok and frame is not None and frame.size:
@@ -285,6 +335,40 @@ class Camera(QThread):
                     span = now - arrivals[0]
                     rate_ready = span > 0 and (span >= .8 or len(arrivals) >= 24)
                     capture_fps = (len(arrivals) - 1) / span if rate_ready else None
+                    if not trial_finished and controls is not None:
+                        brightness.append(float(frame[::24, ::24].mean()))
+                        if trial is None and span >= 1.3 and capture_fps is not None and capture_fps < 19:
+                            baseline_brightness = float(np.median(brightness))
+                            if controls.disable_priority():
+                                mode = "priority_off"
+                            elif controls.restore() and controls.shorten_exposure():
+                                mode = "short_exposure"
+                            else:
+                                mode = None
+                            if mode:
+                                trial = (capture_fps, baseline_brightness, mode)
+                                self._mode("measuring", "Сравниваю частоту и яркость с другими настройками.")
+                                arrivals.clear()
+                                brightness.clear()
+                            else:
+                                restored = controls.restore()
+                                self._mode("unsupported" if restored else "restore_failed",
+                                           "Драйвер не принял настройку высокой частоты." if restored else
+                                           "Драйвер не подтвердил восстановление параметров.")
+                                trial_finished = True
+                        elif trial and span >= 1.4 and capture_fps is not None:
+                            baseline_fps, baseline_brightness, mode = trial
+                            bright_enough = np.median(brightness) >= max(16, .60 * baseline_brightness)
+                            faster = capture_fps >= max(baseline_fps + 4, baseline_fps * 1.25)
+                            if bright_enough and faster:
+                                changed = "Компенсация слабого освещения отключена" if mode == "priority_off" else "Выдержка укорочена"
+                                self._mode(mode, f"{changed}. Частота {baseline_fps:.1f} → {capture_fps:.1f} кадр/с.")
+                            else:
+                                restored = controls.restore()
+                                self._mode("unchanged" if restored else "restore_failed",
+                                           "Короткая выдержка не дала пригодного ускорения. Параметры восстановлены."
+                                           if restored else "Драйвер не подтвердил восстановление параметров.")
+                            trial_finished = True
                     with self._changed:
                         self._pending = (now, frame, capture_fps)
                         self._changed.notify()
@@ -299,9 +383,12 @@ class Camera(QThread):
             failure = "Не удалось получить изображение с камеры"
         finally:
             try:
+                if controls and not controls.restore():
+                    self._mode("restore_failed", "Драйвер не подтвердил восстановление выдержки.")
                 if cap is not None:
                     cap.release()
             finally:
+                scope.close()
                 with self._changed:
                     self._capture_error = failure
                     self._changed.notify_all()
@@ -340,7 +427,7 @@ class Camera(QThread):
                 observation = pipeline.process(frame, timestamp, preview=self.preview)
                 message = observation.message
                 if capture_fps is not None and capture_fps < 15 and observation.features is not None:
-                    message = "Камера даёт мало кадров. Попробуй добавить свет перед лицом."
+                    message = "Камера даёт мало кадров. Можно проверить настройки драйвера."
                 self._observation = replace(observation, capture_fps=capture_fps, message=message)
                 self.status = "Камера работает"
         except Exception:

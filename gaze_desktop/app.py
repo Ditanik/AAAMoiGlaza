@@ -3,18 +3,19 @@ import json
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import psutil
 from PyQt6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSettings, QSize, QStandardPaths, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QImage, QKeySequence, QPainter, QPen, QPixmap, QShortcut
 from PyQt6.QtWidgets import (
     QApplication, QButtonGroup, QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
-    QLabel, QMainWindow, QPushButton, QScrollArea, QSpinBox, QStackedWidget, QVBoxLayout, QWidget,
+    QLabel, QMainWindow, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from aaaglaza.gaze.smoothing import OneEuroSmoother
 
-from .benchmark import PHRASES, RuntimeMetrics, typing_metrics
+from .benchmark import PHRASES, CameraCheck, RuntimeMetrics, algorithms, synthetic_fixture, typing_metrics
 from .calibration import Calibration
 from .models import ALGORITHMS, ProfileStore
 from .styles import stylesheet
@@ -103,8 +104,9 @@ class WindowHeading(QLabel):
 class TargetSurface(QWidget):
     canceled = pyqtSignal()
     continued = pyqtSignal()
+    pause_requested = pyqtSignal()
 
-    def __init__(self, *, light=True, clock=time.monotonic):
+    def __init__(self, *, extra_dim=False, clock=time.monotonic):
         super().__init__(flags=Qt.WindowType.Window)
         self.setWindowTitle("АААМоиГлаза")
         self.target = None
@@ -118,8 +120,11 @@ class TargetSurface(QWidget):
         self.samples_after = float("inf")
         self.clock = clock
         self.last_paint = self.clock()
-        self.light = light
+        self.extra_dim = extra_dim
         self.waiting = False
+        self.allow_pause = False
+        self.stage = ""
+        self.paused = False
         self.passive_close = False
         self.setCursor(Qt.CursorShape.BlankCursor)
 
@@ -146,8 +151,10 @@ class TargetSurface(QWidget):
     def keyPressEvent(self, event):
         if event.key() == Qt.Key.Key_Escape:
             self.canceled.emit()
-        elif self.waiting and event.key() in (Qt.Key.Key_Space, Qt.Key.Key_Return):
+        elif self.waiting and event.key() in (Qt.Key.Key_Space, Qt.Key.Key_Return) and not event.isAutoRepeat():
             self.continued.emit()
+        elif self.allow_pause and event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
+            self.pause_requested.emit()
 
     def mousePressEvent(self, _event):
         if self.waiting:
@@ -167,7 +174,7 @@ class TargetSurface(QWidget):
         self.display_progress += (self.progress - self.display_progress) * min(1.0, dt * 11)
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.fillRect(self.rect(), QColor("#deebe6" if self.light else "#101c29"))
+        p.fillRect(self.rect(), QColor("#141d21" if self.extra_dim else "#243331"))
         p.setFont(QFont("Segoe UI", 13))
         flags = Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap
         message_rect = QRectF(self.width()*.1, self.height()*.48, self.width()*.8, 76)
@@ -176,19 +183,25 @@ class TargetSurface(QWidget):
             center = QPointF(x*self.width(), y*self.height())
             batch_y = self.height() - 68 if y < .70 else 16
             message_rect = QRectF(self.width()*.15, batch_y, self.width()*.7, 45)
-            p.setPen(QPen(QColor("#7fa99b" if self.light else "#508375"), 2))
-            p.setBrush(QColor("#c2dcd2" if self.light else "#223b43"))
+            p.setPen(QPen(QColor("#597f74"), 2))
+            p.setBrush(QColor("#324844"))
             p.drawEllipse(center, 20, 20)
-            p.setPen(QPen(QColor("#176349" if self.light else "#b0efd1"), 4, cap=Qt.PenCapStyle.RoundCap))
+            p.setPen(QPen(QColor("#83b7a4"), 4, cap=Qt.PenCapStyle.RoundCap))
             p.drawArc(QRectF(center.x()-27, center.y()-27, 54, 54),
                       90*16, int(-360*16*self.display_progress))
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor("#173f36" if self.light else "#dcfae7"))
+            p.setBrush(QColor("#c0d8cf"))
             p.drawEllipse(center, 5, 5)
-        p.setPen(QColor("#24423a" if self.light else "#dcf0e9"))
+        p.setPen(QColor("#c6d6d1"))
         p.drawText(message_rect, int(flags), self.message)
-        p.setPen(QColor("#465f5c" if self.light else "#a8c1be"))
-        p.drawText(16, 29, "Esc — выйти")
+        p.setPen(QColor("#a8bcb7"))
+        key_hint = "Esc — выйти"
+        if self.allow_pause:
+            key_hint += "   ·   Пробел — продолжить" if self.paused else "   ·   Пробел — передышка"
+        p.drawText(16, 29, key_hint)
+        if self.stage:
+            p.drawText(QRectF(self.width()*.55, 10, self.width()*.42, 30),
+                       int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter), self.stage)
 
 
 class MainWindow(QMainWindow):
@@ -215,6 +228,13 @@ class MainWindow(QMainWindow):
         self.performance = {}
         self.last_calibration = {}
         self.last_accuracy = {}
+        self.last_camera_check = {}
+        self.last_synthetic = {}
+        self.camera_check = None
+        self.research_candidate = None
+        self.practice_model = None
+        self.calibration_attempts = 0
+        self.keyboard_scope_matches = True
         self.last_exercise = {}
         self.last_typing = {}
         self.typing_trial = None
@@ -391,6 +411,7 @@ class MainWindow(QMainWindow):
         self.preview = label("Предпросмотр выключен", "preview", True)
         self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.preview.setMinimumHeight(190)
+        self.preview.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
         camera_layout.addWidget(self.preview, 1)
         choose = QHBoxLayout()
         self.camera_index = QComboBox()
@@ -400,9 +421,17 @@ class MainWindow(QMainWindow):
         self.camera_index.setCurrentIndex(max(0, min(7, self.settings.value("camera", 0, type=int))))
         self.camera_index.currentIndexChanged.connect(self.pick_camera)
         self.camera_toggle = button("Выключить камеру", self.toggle_camera)
+        self.stable_fps = QCheckBox("Высокая частота камеры")
+        self.stable_fps.setChecked(self.settings.value("stableCameraFps", sys.platform == "win32", type=bool))
+        self.stable_fps.setEnabled(sys.platform == "win32")
+        self.stable_fps.toggled.connect(self.update_camera_mode)
+        self.stable_fps.setToolTip("Камера попробует поддерживать частоту при слабом свете. Изображение может стать темнее.")
         choose.addWidget(self.camera_index, 1)
         choose.addWidget(self.camera_toggle)
         camera_layout.addLayout(choose)
+        camera_layout.addWidget(self.stable_fps)
+        if sys.platform == "win32":
+            camera_layout.addWidget(button("Настройки драйвера", self.open_driver_settings))
         self.camera_status = label("", "small", True)
         camera_layout.addWidget(self.camera_status)
         layout.addWidget(camera_card, 0, 0, 2, 1)
@@ -416,6 +445,7 @@ class MainWindow(QMainWindow):
         calibrate.addWidget(self.calibrate_button)
         calibrate.addWidget(self.drift_button)
         calibrate.addWidget(self.calibration_result)
+        calibrate.addWidget(button("Открыть диагностику", lambda: self.navigate("research")))
         layout.addWidget(calibration_card, 0, 1)
 
         options, option_layout = panel()
@@ -430,9 +460,9 @@ class MainWindow(QMainWindow):
         self.external_option.setChecked(self.settings.value("external", False, type=bool))
         self.external_option.toggled.connect(self.update_external)
         self.external_option.setEnabled(self.typing.external.backend is not None)
-        self.light_calibration = QCheckBox("Светлый фон калибровки")
-        self.light_calibration.setChecked(self.settings.value("lightCalibration", True, type=bool))
-        self.light_calibration.toggled.connect(lambda checked: self.settings.setValue("lightCalibration", checked))
+        self.dim_calibration = QCheckBox("Ещё темнее фон калибровки")
+        self.dim_calibration.setChecked(self.settings.value("dimCalibration", False, type=bool))
+        self.dim_calibration.toggled.connect(lambda checked: self.settings.setValue("dimCalibration", checked))
         self.dwell = QSpinBox()
         self.dwell.setRange(350, 1800)
         self.dwell.setSingleStep(50)
@@ -447,7 +477,7 @@ class MainWindow(QMainWindow):
         option_layout.addWidget(self.dark)
         option_layout.addWidget(self.large)
         option_layout.addWidget(self.external_option)
-        option_layout.addWidget(self.light_calibration)
+        option_layout.addWidget(self.dim_calibration)
         option_layout.addLayout(delay)
         layout.addWidget(options, 1, 1)
         layout.setColumnStretch(0, 56)
@@ -502,6 +532,7 @@ class MainWindow(QMainWindow):
             self.repair_zone.addItem(text, xy)
         self.repair_button = button("Дообучить область", lambda: self.start_calibration("repair"))
         self.personalize_button = button("Уточнить модель", lambda: self.start_calibration("personalize"))
+        self.gesture_calibration_button = button("Настроить жесты для клавиатуры", self.start_keyboard_calibration)
         self.rollback = button("Вернуть предыдущую модель", self.rollback_profile)
         repair_controls = QGridLayout()
         repair_controls.addWidget(self.repair_zone, 0, 0)
@@ -510,6 +541,7 @@ class MainWindow(QMainWindow):
         repair_controls.addWidget(self.rollback, 1, 1)
         row.addLayout(model_controls)
         row.addLayout(repair_controls)
+        row.addWidget(self.gesture_calibration_button)
         self.model_note = label("", "description", True)
         row.addWidget(self.model_note)
         layout.addWidget(model)
@@ -519,13 +551,22 @@ class MainWindow(QMainWindow):
         self.metrics = label("Ожидание данных камеры", "description", True)
         self.accuracy_summary = label("", "description", True)
         self.typing_summary = label("", "description", True)
+        self.camera_check_summary = label("Диагностика камеры и сравнение на примере доступны без профиля.", "description", True)
+        self.synthetic_summary = label("", "description", True)
         column.addWidget(self.metrics)
+        column.addWidget(self.camera_check_summary)
+        column.addWidget(self.synthetic_summary)
         column.addWidget(self.accuracy_summary)
         column.addWidget(self.typing_summary)
-        actions = QHBoxLayout()
-        actions.addWidget(button("Проверить взгляд", self.start_accuracy))
-        actions.addWidget(button("Замерить набор фразы", self.start_typing_trial))
-        actions.addWidget(button("Сохранить отчёт", self.export_report))
+        actions = QGridLayout()
+        actions.addWidget(button("Диагностика камеры", self.start_camera_check), 0, 0)
+        actions.addWidget(button("Сравнить на примере", self.run_synthetic_check), 0, 1)
+        self.accuracy_button = button("Проверить взгляд", self.start_accuracy)
+        actions.addWidget(self.accuracy_button, 1, 0)
+        self.practice_button = button("Пробный набор морганием", self.start_gesture_practice)
+        actions.addWidget(self.practice_button, 1, 1)
+        actions.addWidget(button("Замерить набор фразы", self.start_typing_trial), 2, 0)
+        actions.addWidget(button("Сохранить отчёт", self.export_report), 2, 1)
         column.addLayout(actions)
         layout.addWidget(report)
         layout.addStretch()
@@ -544,8 +585,21 @@ class MainWindow(QMainWindow):
         self.settings.setValue("external", enabled)
         self.typing.set_external_enabled(enabled)
 
+    def update_camera_mode(self, enabled):
+        self.settings.setValue("stableCameraFps", enabled)
+        self.pick_camera(self.camera_index.currentIndex())
+
+    def open_driver_settings(self):
+        if self.camera and self.camera.isRunning():
+            self.typing.emergency_stop()
+            self.camera.request_driver_settings()
+            self.announce("Если есть «Компенсация слабого освещения», отключи её и сравни FPS в диагностике.")
+        else:
+            self.announce("Сначала включи камеру.")
+
     def screen_changed(self):
         self.stop_action()
+        self.research_candidate = None
         self.load_profile()
 
     def primary_screen_changed(self, screen):
@@ -570,11 +624,21 @@ class MainWindow(QMainWindow):
         self.smoother.reset()
 
     def update_profile_controls(self):
-        self.drift_button.setEnabled(self.profile is not None)
-        self.repair_button.setEnabled(self.profile is not None)
-        self.personalize_button.setEnabled(self.profile is not None)
+        screen_profile = self.profile and not self.profile.keyboard_bounds
+        self.drift_button.setEnabled(bool(screen_profile))
+        self.repair_button.setEnabled(bool(screen_profile))
+        self.personalize_button.setEnabled(bool(screen_profile))
         self.rollback.setEnabled(bool(self.profile and self.profile.rollback))
-        text = f"Активная модель · {ALGORITHM_NAMES[self.profile.model.algorithm]}" if self.profile else "Сначала пройди калибровку."
+        self.accuracy_button.setEnabled(bool(self.profile or self.research_candidate))
+        self.practice_button.setEnabled(bool(self.profile or self.research_candidate))
+        if self.profile:
+            text = f"Активная модель · {ALGORITHM_NAMES[self.profile.model.algorithm]}"
+            if self.profile.keyboard_bounds:
+                text += " · область клавиатуры"
+        elif self.research_candidate:
+            text = "Можно измерить последнюю пробную модель. Для ввода она не применяется."
+        else:
+            text = "Модели взгляда пока нет. Можно проверить камеру или сравнить методы на примере."
         self.model_note.setText(text)
 
     def change_algorithm(self, _index):
@@ -591,6 +655,11 @@ class MainWindow(QMainWindow):
         self.stop_action()
         self.requested_camera = index if self.camera_enabled else None
         self.latest = None
+        self.research_candidate = None
+        self.practice_model = None
+        self.typing.set_external_enabled(self.external_option.isChecked())
+        self.calibration_attempts = 0
+        self.camera_check = None
         self.last_frame = -1.0
         self.runtime = RuntimeMetrics()
         self.load_profile()
@@ -609,7 +678,7 @@ class MainWindow(QMainWindow):
         if self.closing or self.requested_camera is None:
             return
         index, self.requested_camera = self.requested_camera, None
-        self.camera = Camera(index, self)
+        self.camera = Camera(index, self, stable_fps=self.stable_fps.isChecked())
         self.camera_retired = False
         self.camera.finished.connect(self.camera_finished)
         self.camera.start()
@@ -637,6 +706,8 @@ class MainWindow(QMainWindow):
         if getattr(self, "current_page", None) == "input" and page != "input":
             self.typing.emergency_stop()
             self.cancel_typing_trial()
+            self.practice_model = None
+            self.typing.set_external_enabled(self.external_option.isChecked())
         self.current_page = page
         self.nav_buttons[page].setChecked(True)
         self.pages.setCurrentWidget(self.page_scrolls[page])
@@ -650,6 +721,8 @@ class MainWindow(QMainWindow):
         }
         self.title.setText(titles[page])
         self.hint.setText(hints[page])
+        if page == "input":
+            QTimer.singleShot(0, self.check_keyboard_placement)
 
     def announce(self, message):
         self.hint.setText(message)
@@ -670,10 +743,17 @@ class MainWindow(QMainWindow):
 
     def open_surface(self):
         self.typing.emergency_stop()
-        self.surface = TargetSurface(light=self.light_calibration.isChecked())
+        self.surface = TargetSurface(extra_dim=self.dim_calibration.isChecked())
         self.surface.canceled.connect(self.stop_action)
         self.surface.continued.connect(self.advance_pose)
+        self.surface.pause_requested.connect(self.pause_calibration)
+        self.surface.allow_pause = isinstance(self.run, Calibration)
         self.show_on_screen(self.surface)
+
+    def pause_calibration(self):
+        if isinstance(self.run, Calibration):
+            self.run.toggle_pause(time.monotonic())
+            self.advance_run(time.monotonic())
 
     def start_calibration(self, kind):
         if not self.camera_ready():
@@ -693,6 +773,71 @@ class MainWindow(QMainWindow):
         self.run_kind = kind
         self.open_surface()
 
+    def keyboard_area(self):
+        keys = [key for key in self.typing.keyboard if key.token.startswith("char:")
+                and len(key.token) == 6 and key.token[-1].isalpha() and key.isVisible()]
+        if not keys:
+            return None
+        screen_rect = self.screen.geometry()
+        viewport = self.page_scrolls["input"].viewport()
+        viewport_rect = QRect(viewport.mapToGlobal(QPoint()), viewport.size()).intersected(screen_rect)
+        box = QRect()
+        for key in keys:
+            rect = QRect(key.mapToGlobal(QPoint()), key.size())
+            if not viewport_rect.contains(rect):
+                return None
+            box = box.united(rect)
+        width, height = self.size_px
+        bounds = ((box.x() - screen_rect.x()) / width, (box.y() - screen_rect.y()) / height,
+                  box.width() / width, box.height() / height)
+        key_size = (min(key.width() for key in keys) / width, min(key.height() for key in keys) / height)
+        return bounds, key_size
+
+    def check_keyboard_placement(self):
+        profile = self.profile or self.practice_model
+        if not profile or not profile.keyboard_bounds:
+            self.keyboard_scope_matches = True
+            return
+        area = self.keyboard_area()
+        if area is None:
+            self.keyboard_scope_matches = False
+        else:
+            current, _ = area
+            expected = profile.keyboard_bounds
+            letter_width, letter_height = profile.keyboard_key_size
+            self.keyboard_scope_matches = (
+                max(abs(current[0] - expected[0]), abs(sum(current[0::2]) - sum(expected[0::2]))) <= .65 * letter_width
+                and max(abs(current[1] - expected[1]), abs(sum(current[1::2]) - sum(expected[1::2]))) <= .65 * letter_height
+            )
+        if not self.keyboard_scope_matches:
+            self.typing.reset_gaze()
+            self.announce("Клавиатура сместилась. Верни прежний размер и положение окна, чтобы продолжить жесты.")
+
+    def start_keyboard_calibration(self):
+        if not self.camera_ready():
+            return
+        if self.windowHandle().screen() is not self.screen:
+            self.announce("Перемести окно на основной экран, где работает взгляд.")
+            return
+        self.navigate("input")
+        self.typing.set_method("gesture")
+        QTimer.singleShot(0, self.open_keyboard_calibration)
+
+    def open_keyboard_calibration(self):
+        area = self.keyboard_area()
+        if area is None:
+            self.announce("Разверни окно, чтобы все буквенные клавиши были видны, затем запусти настройку жестов.")
+            return
+        bounds, key_size = area
+        try:
+            self.run = Calibration.for_keyboard(self.size_px, self.algorithm.currentData(), bounds,
+                                               self.profile, key_size=key_size)
+        except ValueError as error:
+            self.announce(str(error))
+            return
+        self.run_kind = "keyboard"
+        self.open_surface()
+
     def finish_calibration(self):
         run = self.run
         self.last_calibration = dict(run.report)
@@ -705,9 +850,20 @@ class MainWindow(QMainWindow):
                 except (OSError, ValueError):
                     result = "Профиль работает до закрытия приложения. Не удалось сохранить его на диск."
                 else:
-                    result = "Калибровка сохранена. Можно перейти к вводу."
+                    result = ("Жесты настроены для этой области клавиатуры. Нажми «Продолжить»."
+                              if self.run_kind == "keyboard" else "Калибровка сохранена. Можно перейти к вводу.")
                 self.profile = next_profile
-                self.update_profile_controls()
+                self.research_candidate = None
+                self.calibration_attempts = 0
+        else:
+            self.calibration_attempts += 1
+            training = tuple(run.training)
+            if run.model is not None and len({point.xy for point in training}) >= 6:
+                self.research_candidate = SimpleNamespace(model=run.model, training=training,
+                    keyboard_bounds=run.keyboard_bounds, keyboard_key_size=run.keyboard_key_size)
+            if self.calibration_attempts >= 2:
+                result += " Сделай перерыв. Диагностика камеры доступна в «Исследовании»."
+        self.update_profile_controls()
         self.close_surface()
         self.calibration_result.setText(result)
         self.announce(result)
@@ -725,13 +881,59 @@ class MainWindow(QMainWindow):
         self.announce("Предыдущая модель восстановлена.")
 
     def start_accuracy(self):
-        if not self.profile:
-            self.announce("Для измерения сначала пройди калибровку.")
+        tested_model = self.profile or self.research_candidate
+        if tested_model is None:
+            self.announce("Сейчас доступны диагностика камеры и сравнение на примере.")
             return
         if self.camera_ready():
-            self.run = AccuracyRun(self.profile, self.size_px, time.monotonic())
+            self.run = AccuracyRun(tested_model, self.size_px, time.monotonic())
             self.run_kind = "accuracy"
             self.open_surface()
+
+    def start_gesture_practice(self):
+        if not self.camera_ready():
+            return
+        self.navigate("input")
+        self.practice_model = None if self.profile else self.research_candidate
+        self.typing.set_external_enabled(False)
+        self.typing.set_method("gesture")
+        self.typing.set_paused(False)
+        self.check_keyboard_placement()
+        if self.keyboard_scope_matches:
+            message = "Пробный набор. Смотри на букву. Когда она подсветится, медленно моргни и снова посмотри на неё."
+            if self.practice_model:
+                message += " На этой модели возможны промахи. Отправка в другие окна выключена."
+            self.announce(message)
+
+    def start_camera_check(self):
+        if not self.camera_ready():
+            return
+        self.camera_check = CameraCheck(time.monotonic())
+        self.camera_check_summary.setText("Измеряю шесть секунд. Можно смотреть естественно и моргать.")
+
+    def finish_camera_check(self, now):
+        result = self.camera_check.report(now)
+        self.camera_check = None
+        result["fps_control"] = self.camera.fps_control_status if self.camera else ""
+        self.last_camera_check = result
+        if not result["frames"]:
+            self.camera_check_summary.setText("За шесть секунд камера не отдала кадров.")
+            return
+        fps = result.get("capture_fps_median", result["delivered_fps"])
+        message = f"Камера {fps:.1f} кадр/с · приложение {result['delivered_fps']:.1f} кадр/с · " \
+                  f"глаза видны в {result['valid_frames_pct']:.0f}% кадров."
+        if fps < 18:
+            message += " Частота ограничена на захвате. Проверь режим высокой частоты и свет на лице."
+        elif result["valid_frames_pct"] < 65:
+            message += " Посмотри, что перекрывает глаза на предпросмотре."
+        self.camera_check_summary.setText(message)
+
+    def run_synthetic_check(self):
+        training, checks = synthetic_fixture()
+        self.last_synthetic = algorithms(training, checks, self.size_px)
+        model_results = " · ".join(f"{ALGORITHM_NAMES[name]} {record['all']['median_px']:.0f} px"
+                                   for name, record in self.last_synthetic.items())
+        self.synthetic_summary.setText(f"Медиана на искусственном примере · {model_results}")
 
     def advance_pose(self):
         if isinstance(self.run, AccuracyRun) and self.run.waiting:
@@ -852,7 +1054,7 @@ class MainWindow(QMainWindow):
 
     def cancel_typing_trial(self):
         if self.typing_trial:
-            self.typing.set_external_enabled(self.external_option.isChecked())
+            self.typing.set_external_enabled(self.external_option.isChecked() and self.practice_model is None)
         self.typing_trial = None
         if shortcut := getattr(self, "finish_trial_shortcut", None):
             shortcut.setEnabled(False)
@@ -865,6 +1067,7 @@ class MainWindow(QMainWindow):
             return
         report = {"screen_logical_px": self.size_px, "runtime": self.performance,
                   "calibration": self.last_calibration, "accuracy": self.last_accuracy,
+                  "camera_diagnostic": self.last_camera_check, "synthetic": self.last_synthetic,
                   "exercise": self.last_exercise, "typing": self.last_typing}
         try:
             Path(name).write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -881,6 +1084,10 @@ class MainWindow(QMainWindow):
         if observation and observation.timestamp > self.last_frame and now - observation.timestamp < .35:
             self.latest, self.last_frame = observation, observation.timestamp
             self.runtime.record(observation, now)
+            if self.camera_check:
+                self.camera_check.record(observation, now)
+            if self.current_page == "setup":
+                self.update_camera_preview(observation.frame)
             self.handle_frame(observation)
         elif now - self.last_frame >= .35:
             self.typing.reset_gaze()
@@ -889,6 +1096,8 @@ class MainWindow(QMainWindow):
             self.exercise.observe(None, now)
         if self.run and self.surface.isActiveWindow():
             self.advance_run(now)
+        if self.camera_check and now - self.camera_check.started >= self.camera_check.duration:
+            self.finish_camera_check(now)
         if now - self.last_status_update >= .50:
             self.update_camera_status()
             self.last_status_update = now
@@ -901,7 +1110,8 @@ class MainWindow(QMainWindow):
             self.run.consume(observation)
             return
         if self.run:
-            self.run.consume(observation.features, observation.quality, observation.timestamp, observation.closed)
+            self.run.consume(observation.features, observation.quality, observation.timestamp, observation.closed,
+                             camera_message=observation.message, fps=observation.capture_fps)
             return
         if self.exercise and self.exercise.use_mouse:
             return
@@ -910,16 +1120,14 @@ class MainWindow(QMainWindow):
         if not self.exercise and (self.current_page != "input" or self.windowHandle().screen() is not self.screen):
             self.typing.reset_gaze()
             return
-        if not self.exercise and self.typing.method == "scan":
-            quality = observation.quality if observation.features is not None or any(observation.eye_closed) else 0.0
-            self.typing.observe(None, quality, observation.timestamp,
-                                blink=observation.closed, eye_closed=observation.eye_closed)
+        profile = self.profile or self.practice_model
+        if not profile:
             return
-        if not self.profile:
+        if not self.exercise and not self.keyboard_scope_matches:
             return
         position = None
         confidence = 0.0
-        if observation.features is not None and (prediction := self.profile.model.predict(observation.features, observation.quality)):
+        if observation.features is not None and (prediction := profile.model.predict(observation.features, observation.quality)):
             confidence = prediction.confidence
             if confidence >= MIN_CONFIDENCE:
                 geo = self.screen.geometry()
@@ -941,7 +1149,8 @@ class MainWindow(QMainWindow):
                     position = None
             blink_confidence = max(confidence, observation.quality) if any(observation.eye_closed) else confidence
             self.typing.observe(position, blink_confidence, observation.timestamp,
-                                blink=observation.closed, eye_closed=observation.eye_closed)
+                                blink=observation.closed, eye_closed=observation.eye_closed,
+                                frame_quality=observation.quality)
 
     def advance_run(self, now):
         run = self.run
@@ -949,6 +1158,7 @@ class MainWindow(QMainWindow):
         if isinstance(run, AccuracyRun):
             if run.done:
                 self.last_accuracy = run.report()
+                self.last_accuracy["model_status"] = "active" if self.profile else "research_candidate"
                 normal = self.last_accuracy["active_model"].get("normal")
                 shifted = self.last_accuracy["active_model"].get("head_shift")
                 chunks = [f"{title} · {result['median_px']:.0f} px"
@@ -959,7 +1169,7 @@ class MainWindow(QMainWindow):
                 self.close_surface()
                 if normal and (normal["hit_rate"] < .60 or normal["median_px"] > .07 * self.size_px[0]):
                     self.typing.emergency_stop()
-                    self.announce("Пока трудно попадать в клавиши. Попробуй добавить ровный свет и повторить калибровку.")
+                    self.announce("В этой серии взгляд часто проходил мимо цели. Результат и покрытие записаны в отчёт.")
                 else:
                     self.announce(self.accuracy_summary.text())
             else:
@@ -969,7 +1179,15 @@ class MainWindow(QMainWindow):
         elif run.status in ("passed", "failed"):
             self.finish_calibration()
         else:
+            self.surface.paused = run.paused
+            self.surface.stage = run.progress_text
             self.surface.set_target(run.target, run.message, run.progress)
+
+    def update_camera_preview(self, frame):
+        if isinstance(frame, QImage) and not frame.isNull():
+            pixmap = QPixmap.fromImage(frame)
+            self.preview.setPixmap(pixmap.scaled(self.preview.width(), self.preview.height(),
+                Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
 
     def update_camera_status(self):
         active = self.latest and time.monotonic() - self.latest.timestamp < .35
@@ -982,17 +1200,14 @@ class MainWindow(QMainWindow):
         message = self.latest.message if active else self.camera.status if self.camera else "Камера выключена."
         if camera_error:
             message = str(camera_error)
-        self.camera_status.setText(message)
+        device_status = self.camera.fps_control_status if self.camera else ""
+        self.camera_status.setText(f"{message} {device_status}".strip())
         self.calibrate_button.setEnabled(bool(active))
-        if self.current_page == "setup":
-            frame = self.latest.frame if active else None
-            if isinstance(frame, QImage) and not frame.isNull():
-                pixmap = QPixmap.fromImage(frame)
-                self.preview.setPixmap(pixmap.scaled(self.preview.width(), self.preview.height(),
-                    Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
-            else:
-                self.preview.clear()
-                self.preview.setText("Нет изображения. " + message)
+        if self.current_page == "input" and (self.profile or self.practice_model):
+            self.check_keyboard_placement()
+        if self.current_page == "setup" and not active:
+            self.preview.clear()
+            self.preview.setText("Нет изображения. " + message)
         self.performance = self.runtime.values()
         if active and self.latest.capture_size:
             self.performance["capture_size"] = self.latest.capture_size
@@ -1002,7 +1217,7 @@ class MainWindow(QMainWindow):
                                 rss_mib=round(self.process.memory_info().rss / 1024**2, 1))
         perf = self.performance
         self.metrics.setText(
-            f"{perf['fps_median']:.1f} кадр/с · обработка P95 {perf['processing_ms_p95']:.1f} мс · "
+            f"Камера {perf.get('capture_fps_median', perf['fps_median']):.1f} кадр/с · обработка P95 {perf['processing_ms_p95']:.1f} мс · "
             f"доставка P95 {perf['capture_to_ui_ms_p95']:.1f} мс · CPU {perf['cpu_pct_process']:.0f}% · "
             f"RAM {perf['rss_mib']:.0f} МиБ" if "fps_median" in perf else "Ожидание данных камеры")
 

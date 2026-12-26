@@ -6,11 +6,11 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt6.QtCore import QRect, QSettings, Qt
+from PyQt6.QtCore import QRect, QSettings
 from PyQt6.QtWidgets import QApplication
 
 from .app import MainWindow, TargetSurface, fit_window_rect
-from .benchmark import edit_distance, typing_metrics
+from .benchmark import CameraCheck, edit_distance, typing_metrics
 from .vision import Observation
 
 
@@ -61,7 +61,7 @@ class DesktopTests(unittest.TestCase):
         self.assertFalse(surface.accepts_samples(now + surface.duration + .1))
         self.assertTrue(surface.accepts_samples(now + surface.duration + surface.settling + .01))
 
-    def test_scanning_receives_camera_frames_without_a_profile(self):
+    def test_research_checks_work_without_a_profile(self):
         with tempfile.TemporaryDirectory() as directory:
             settings = QSettings(str(Path(directory) / "test.ini"), QSettings.Format.IniFormat)
             with patch("gaze_desktop.app.QSettings", return_value=settings):
@@ -70,12 +70,18 @@ class DesktopTests(unittest.TestCase):
                 window.show()
                 self.app.processEvents()
                 window.profile = None
-                window.navigate("input")
-                window.typing.set_method("scan")
-                with patch("gaze_desktop.app.QApplication.applicationState", return_value=Qt.ApplicationState.ApplicationActive):
-                    with patch.object(window.typing, "observe") as observe:
-                        window.handle_frame(Observation(5., None, .8, True, "", eye_closed=(True, True)))
-                        observe.assert_called_once_with(None, .8, 5., blink=True, eye_closed=(True, True))
+                window.navigate("research")
+                window.run_synthetic_check()
+                self.assertIn("ridge", window.last_synthetic)
+                self.assertFalse(window.accuracy_button.isEnabled())
+                window.camera_check = CameraCheck(1.)
+                for index in range(45):
+                    timestamp = 1. + index / 7.5
+                    window.camera_check.record(Observation(timestamp, (0.,) * 10, .9, False, "Глаза в кадре",
+                                                          capture_fps=7.5, capture_size=(640, 480)), timestamp + .014)
+                window.finish_camera_check(7.)
+                self.assertEqual(window.last_camera_check["capture_fps_median"], 7.5)
+                self.assertIn("7.5", window.camera_check_summary.text())
             finally:
                 window.close()
 

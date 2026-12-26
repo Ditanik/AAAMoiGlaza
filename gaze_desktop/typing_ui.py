@@ -136,7 +136,7 @@ class Key(QPushButton):
         self.token = token
         self.progress = 0.0
         self.predicted = False
-        self.scan_focus = False
+        self.blink_focus = False
         self.setObjectName(kind)
         self.setProperty("compactText", len(label) > 1)
         self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
@@ -158,19 +158,19 @@ class Key(QPushButton):
             self.predicted = enabled
             self.update()
 
-    def set_scan_focus(self, enabled: bool) -> None:
-        if self.scan_focus != enabled:
-            self.scan_focus = enabled
+    def set_blink_focus(self, enabled: bool) -> None:
+        if self.blink_focus != enabled:
+            self.blink_focus = enabled
             self.update()
 
     def paintEvent(self, event) -> None:
         super().paintEvent(event)
-        if self.progress == 0 and not self.predicted and not self.scan_focus:
+        if self.progress == 0 and not self.predicted and not self.blink_focus:
             return
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         accent = self.palette().color(QPalette.ColorRole.Highlight)
-        if self.scan_focus:
+        if self.blink_focus:
             painter.setPen(QPen(accent, 3))
             painter.drawRoundedRect(self.rect().adjusted(2, 2, -3, -3), 8, 8)
         painter.setPen(Qt.PenStyle.NoPen)
@@ -193,10 +193,9 @@ class TypingView(QWidget):
     RELEASE_TIME = 0.10
     GESTURE_READY = 0.26
     GESTURE_MIN_QUALITY = 0.60
-    GESTURE_MIN_DURATION = 0.23
-    GESTURE_MAX_DURATION = 0.66
-    SCAN_INTERVAL = 1.0
-    SCAN_OPEN_TIME = 0.24
+    GESTURE_MIN_DURATION = 0.22
+    GESTURE_MAX_DURATION = 0.90
+    GESTURE_MAX_GAP = 0.30
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -223,11 +222,13 @@ class TypingView(QWidget):
         self.held = 0.0
         self.blink_started: float | None = None
         self.blink_ended: float | None = None
+        self.blink_last_closed: float | None = None
         self.blink_candidate: Key | None = None
         self.closed_frames = 0
-        self.scan_key: Key | None = None
-        self.scan_elapsed = 0.0
-        self.scan_opened: float | None = None
+        self.gesture_last_valid: float | None = None
+        self.gesture_reacquired: float | None = None
+        self.gesture_key: Key | None = None
+        self.gesture_hint = ""
         self.external = ExternalInput(system_input(), self)
         self._build()
 
@@ -242,8 +243,7 @@ class TypingView(QWidget):
         layout.setSpacing(8)
         toolbar = QHBoxLayout()
         self.methods: dict[str, Key] = {}
-        methods = (("direct", "Клавиши"), ("grouped", "Группы"),
-                   ("gesture", "Жесты"), ("scan", "Сканирование"))
+        methods = (("direct", "Клавиши"), ("grouped", "Группы"), ("gesture", "Моргание"))
         for method, name in methods:
             button = self._key(f"method:{method}", name, "typingMode")
             button.setCheckable(True)
@@ -372,11 +372,9 @@ class TypingView(QWidget):
         if self.paused:
             self.status.setText("Ввод на паузе")
         elif self.method == "gesture":
-            self.status.setText("Удержи взгляд на клавише и медленно моргни. Можно подмигнуть одним глазом.")
+            self.status.setText("Посмотри на букву. Когда появится рамка, медленно моргни и снова посмотри на неё.")
         elif self.method == "grouped":
             self.status.setText("Задержи взгляд на группе, затем на букве.")
-        elif self.method == "scan":
-            self.status.setText("Медленно моргни или подмигни, когда рамка выделит нужную клавишу.")
         else:
             self.status.setText("Задержи взгляд на клавише для выбора.")
 
@@ -404,21 +402,17 @@ class TypingView(QWidget):
             key.hide()
             key.deleteLater()
         self.keyboard.clear()
-        if self.method not in {"grouped", "scan"} or (self.symbols and self.method == "grouped"):
+        if self.symbols or self.method != "grouped":
             for row, letters in enumerate(SYMBOL_ROWS if self.symbols else ROWS[self.language]):
                 self._fill_letter_row(row, letters.upper() if self.upper else letters)
         elif self.group:
             letters = self.group.upper() if self.upper else self.group
-            midpoint = 3 if self.method == "grouped" else (len(letters) + 1) // 2
-            self._fill_letter_row(0, letters[:midpoint])
-            self._fill_letter_row(1, letters[midpoint:])
+            self._fill_letter_row(0, letters[:3])
+            self._fill_letter_row(1, letters[3:])
             self._place(2, 0, 12, "group_back", "К группам")
         else:
-            groups = SYMBOL_ROWS if self.symbols else GROUPS[self.language]
-            for index, group in enumerate(groups):
-                label = ("Цифры", "Пунктуация", "Символы")[index] if self.symbols else (
-                    " ".join(group.upper() if self.upper else group)
-                )
+            for index, group in enumerate(GROUPS[self.language]):
+                label = " ".join(group.upper() if self.upper else group)
                 self._place(index // 2, (index % 2) * 6, 6, f"group:{group}", label)
 
         controls = (
@@ -483,8 +477,7 @@ class TypingView(QWidget):
             token = f"char:{token}"
         if token.startswith("group:"):
             group = token.removeprefix("group:")
-            groups = SYMBOL_ROWS if self.symbols else GROUPS[self.language]
-            if self.method in {"grouped", "scan"} and group in groups:
+            if self.method == "grouped" and not self.symbols and group in GROUPS[self.language]:
                 self.group = group
                 self._rebuild_keys()
         elif token in {"group_back", "language", "case", "symbols"}:
@@ -546,7 +539,7 @@ class TypingView(QWidget):
         action = value if value else token
         self.key_committed.emit(action)
         self.selection_committed.emit(action, source)
-        if self.method in {"grouped", "scan"} and self.group is not None and value:
+        if self.method == "grouped" and self.group is not None and value:
             self.group = None
             self._rebuild_keys()
 
@@ -560,82 +553,35 @@ class TypingView(QWidget):
     def reset_gaze(self) -> None:
         """Cancel ongoing selection, retaining the release guard after a commit."""
         self._show_progress(None)
+        self._show_gesture(None)
         self.candidate = None
         self.last_time = self.last_point = None
         self.held = 0.0
         self.release_started = None
-        self.blink_started = self.blink_ended = self.blink_candidate = None
+        self._clear_blink()
+        self.gesture_last_valid = None
+
+    def _clear_blink(self) -> None:
+        self.blink_started = self.blink_ended = self.blink_last_closed = None
+        self.blink_candidate = None
         self.closed_frames = 0
-        self._set_scan_key(None)
-        self.scan_elapsed = 0.0
-        self.scan_opened = None
+        self.gesture_reacquired = None
 
-    def _set_scan_key(self, key: Key | None) -> None:
-        if key is self.scan_key:
+    def _show_gesture(self, key: Key | None, instruction: str = "") -> None:
+        if key is not self.gesture_key:
+            if self.gesture_key is not None:
+                self.gesture_key.set_blink_focus(False)
+            self.gesture_key = key
+            if key is not None:
+                key.set_blink_focus(True)
+        hint = f"«{key.text()}» · {instruction}" if key is not None else ""
+        if hint == self.gesture_hint:
             return
-        if self.scan_key is not None:
-            self.scan_key.set_scan_focus(False)
-        self.scan_key = key
-        if key is not None:
-            key.set_scan_focus(True)
-
-    def _scan_targets(self) -> list[Key]:
-        if self.group:
-            keys = [
-                key for key in self.keyboard
-                if key.token == "group_back" or (key.token.startswith("char:") and key.token != "char: ")
-            ]
-        else:
-            editing = ("char: ", "backspace", "undo", "enter", "language", "case", "symbols")
-            buttons = {key.token: key for key in self.keyboard}
-            groups = [key for key in self.keyboard if key.token.startswith("group:")]
-            keys = groups + [buttons[token] for token in editing] + self.suggestion_buttons
-        return [key for key in (*keys, self.pause_button) if self._eligible(key)]
-
-    def _observe_scan(self, confidence: float, timestamp: float, elapsed: float, closed: bool) -> None:
-        if self.paused or self.external.phase or not math.isfinite(confidence) or confidence < self.GESTURE_MIN_QUALITY:
-            self.reset_gaze()
-            return
-        self.last_time = timestamp
-        if closed:
-            if self.blink_started is None:
-                self.blink_started = timestamp
-                self.blink_candidate = (
-                    self.scan_key if self.scan_opened is not None
-                    and timestamp - self.scan_opened >= self.SCAN_OPEN_TIME else None
-                )
-                self.scan_opened = None
-            self.closed_frames += 1
-            return
-        if self.blink_started is not None:
-            duration = timestamp - self.blink_started
-            selected = self.blink_candidate
-            self.blink_started = self.blink_candidate = None
-            frames, self.closed_frames = self.closed_frames, 0
-            self.scan_opened = timestamp
-            if (selected is not None and self._eligible(selected) and frames >= 3
-                    and self.GESTURE_MIN_DURATION <= duration <= self.GESTURE_MAX_DURATION):
-                self.reset_gaze()
-                self.accept_token(selected.token, source="scan")
-            return
-        if self.scan_opened is None:
-            self.scan_opened = timestamp
-        if timestamp - self.scan_opened < self.SCAN_OPEN_TIME:
-            return
-        targets = self._scan_targets()
-        if not targets:
-            self.reset_gaze()
-            return
-        if self.scan_key not in targets:
-            self._set_scan_key(targets[0])
-            self.scan_elapsed = 0.0
-        else:
-            self.scan_elapsed += elapsed
-            if self.scan_elapsed >= self.SCAN_INTERVAL:
-                index = targets.index(self.scan_key)
-                self._set_scan_key(targets[(index + 1) % len(targets)])
-                self.scan_elapsed = 0.0
-        self._show_progress(self.scan_key, self.scan_elapsed / self.SCAN_INTERVAL)
+        previous, self.gesture_hint = self.gesture_hint, hint
+        if hint:
+            self.status.setText(hint)
+        elif self.status.text() == previous:
+            self._method_status()
 
     def _eligible(self, key: Key) -> bool:
         if not key.isVisible() or not key.isEnabled():
@@ -675,7 +621,8 @@ class TypingView(QWidget):
         return True
 
     def _activate(self, key: Key) -> None:
-        self.lock_rect = self._rect(key).adjusted(-3, -3, 3, 3)
+        # A fresh fixation and a fresh blink already guard repeated gesture input.
+        self.lock_rect = None if self._requires_gesture(key) else self._rect(key).adjusted(-3, -3, 3, 3)
         self.reset_gaze()
         self.accept_token(key.token, source="gaze")
 
@@ -684,25 +631,93 @@ class TypingView(QWidget):
             key.token.startswith(("char:", "word:")) or key.token in {"enter", "backspace", "undo"}
         )
 
-    def _closed_frame(self, timestamp: float) -> None:
+    def _gesture_missing(self, timestamp: float) -> None:
+        recent = self.blink_last_closed if self.blink_started is not None else self.gesture_last_valid
+        if recent is None or timestamp - recent > self.GESTURE_MAX_GAP:
+            self.reset_gaze()
+        else:
+            self.last_time = timestamp
+            self.last_point = None
+
+    def _closed_frame(self, timestamp: float, quality: float) -> None:
+        if not math.isfinite(quality) or quality < self.GESTURE_MIN_QUALITY:
+            self._gesture_missing(timestamp)
+            return
         if self.blink_ended is not None:
+            self.reset_gaze()
+        if self.blink_last_closed is not None and timestamp - self.blink_last_closed > self.GESTURE_MAX_GAP:
             self.reset_gaze()
         if self.blink_started is None:
             self.blink_started = timestamp
             self.blink_candidate = (
                 self.candidate if self.candidate is not None and self._requires_gesture(self.candidate)
-                and self.held >= self.GESTURE_READY else None
+                and self.held >= self.GESTURE_READY and self.gesture_last_valid is not None
+                and timestamp - self.gesture_last_valid <= self.GESTURE_MAX_GAP else None
             )
+        duration = timestamp - self.blink_started
+        if duration > self.GESTURE_MAX_DURATION:
+            self.reset_gaze()
+            return
         self.closed_frames += 1
+        self.blink_last_closed = timestamp
         if self.blink_candidate is not None:
-            self._show_progress(self.blink_candidate, min(1.0, 0.72 + (timestamp - self.blink_started)))
+            self._show_progress(self.blink_candidate, min(1.0, 0.72 + duration))
+            if self.closed_frames >= 3 and duration >= self.GESTURE_MIN_DURATION:
+                self._show_gesture(self.blink_candidate, "открой глаза и удержи взгляд на клавише")
         self.last_time = timestamp
+
+    def _finish_blink(self, point: QPoint | None, reliable_open: bool, timestamp: float) -> bool:
+        """Return whether this observation has been handled as part of a blink."""
+        selected = self.blink_candidate
+        if self.blink_ended is None:
+            if not reliable_open:
+                self._gesture_missing(timestamp)
+                return True
+            if timestamp - self.blink_last_closed > self.GESTURE_MAX_GAP:
+                self.reset_gaze()
+                return False
+            self.blink_ended = timestamp
+        same_key = (
+            point is not None and selected is not None and self._eligible(selected)
+            and self._rect(selected).contains(point)
+        )
+        valid = (
+            selected is not None and self.closed_frames >= 3
+            and self.blink_last_closed - self.blink_started >= self.GESTURE_MIN_DURATION
+            and self.blink_ended - self.blink_started <= self.GESTURE_MAX_DURATION
+        )
+        if not valid:
+            self._clear_blink()
+            if same_key:
+                # Ignore a normal blink without forcing the user to aim again.
+                self.last_point = point
+                self.gesture_last_valid = self.last_time = timestamp
+                self._show_progress(selected, 0.72)
+                self._show_gesture(selected, "готово к медленному морганию")
+                return True
+            self.reset_gaze()
+            return False
+        if timestamp - self.blink_ended > self.GESTURE_MAX_GAP or (point is not None and not same_key):
+            self.reset_gaze()
+            return False
+        self.last_time = timestamp
+        if point is None:
+            self.gesture_reacquired = None
+        elif self.gesture_reacquired is None:
+            self.gesture_reacquired = timestamp
+        elif timestamp - self.gesture_reacquired >= 0.02:
+            self._activate(selected)
+        return True
 
     def observe(
         self, screen_position: tuple[float, float] | None, confidence: float, timestamp: float,
-        *, blink: bool = False, eye_closed: tuple[bool, bool] | None = None,
+        *, blink: bool = False, eye_closed: tuple[bool, bool] | None = None, frame_quality: float | None = None,
     ) -> None:
-        """Feed one new observation. During eye closure, confidence is camera quality."""
+        """Feed a fresh observation in global Qt coordinates.
+
+        Frame quality can establish that the eyes reopened while the prediction
+        is unavailable. Older callers pass frame quality as confidence on closure.
+        """
         if (not self.isVisible() or not self.window().isActiveWindow()
                 or QApplication.activeModalWidget() is not None or QApplication.activePopupWidget() is not None):
             self.reset_gaze()
@@ -713,47 +728,43 @@ class TypingView(QWidget):
         if self.last_time is not None and timestamp == self.last_time:
             return
         elapsed = timestamp - self.last_time if self.last_time is not None else 0.0
-        if elapsed < 0 or elapsed > self.MAX_FRAME_GAP:
+        gesture = self.method == "gesture"
+        max_gap = self.GESTURE_MAX_GAP if gesture else self.MAX_FRAME_GAP
+        if elapsed < 0 or elapsed > max_gap:
             self.reset_gaze()
             elapsed = 0.0
         closed = blink or (eye_closed is not None and any(eye_closed))
-        if self.method == "scan":
-            self._observe_scan(confidence, timestamp, elapsed, closed)
-            return
-        if blink or (self.method == "gesture" and closed):
-            if not math.isfinite(confidence) or confidence < self.GESTURE_MIN_QUALITY:
+        if blink or (gesture and closed):
+            if gesture:
+                self._closed_frame(timestamp, confidence if frame_quality is None else frame_quality)
+            else:
                 self.reset_gaze()
-                return
-            self._closed_frame(timestamp)
             return
-        if self.blink_started is not None and self.blink_ended is None:
-            self.blink_ended = timestamp
-        if (
-            screen_position is None or not math.isfinite(confidence) or confidence < self.MIN_CONFIDENCE
-            or not all(math.isfinite(value) for value in screen_position)
-        ):
-            if self.blink_candidate is not None and self.blink_ended is not None and timestamp - self.blink_ended < 0.13:
-                self.last_time = timestamp
+        point = None
+        if (screen_position is not None and math.isfinite(confidence) and confidence >= self.MIN_CONFIDENCE
+                and all(math.isfinite(value) for value in screen_position)):
+            point = QPoint(*(round(value) for value in screen_position))
+        if self.blink_started is not None:
+            reliable_open = point is not None or (
+                frame_quality is not None and math.isfinite(frame_quality) and frame_quality >= self.GESTURE_MIN_QUALITY
+            )
+            if self._finish_blink(point, reliable_open, timestamp):
                 return
+            elapsed = 0.0
+        if point is None:
+            if gesture:
+                self._gesture_missing(timestamp)
+            else:
+                self.reset_gaze()
+            return
+        if (gesture and self.gesture_last_valid is not None
+                and timestamp - self.gesture_last_valid > self.GESTURE_MAX_GAP):
             self.reset_gaze()
-            return
-        point = QPoint(*(round(value) for value in screen_position))
+            elapsed = 0.0
         if not self._release_ready(point, timestamp):
             self.last_time = timestamp
             return
         target = self._target_at(point)
-        if self.blink_ended is not None:
-            duration = self.blink_ended - self.blink_started
-            confirmed = (
-                target is not None and target is self.blink_candidate and self.closed_frames >= 3
-                and self.GESTURE_MIN_DURATION <= duration <= self.GESTURE_MAX_DURATION
-                and timestamp - self.blink_ended < 0.13
-            )
-            self.reset_gaze()
-            if confirmed:
-                self._activate(target)
-                return
-            elapsed = 0.0
         if target is not self.candidate:
             self.candidate, self.held = target, 0.0
         elif target is not None and self.last_point is not None:
@@ -767,11 +778,18 @@ class TypingView(QWidget):
                 self.held = 0.0
         self.last_point, self.last_time = point, timestamp
         if target is None:
+            self.gesture_last_valid = None
+            self._show_gesture(None)
             self._show_progress(None)
             return
         if self._requires_gesture(target):
+            self.gesture_last_valid = timestamp
+            ready = self.held >= self.GESTURE_READY
+            self._show_gesture(target if ready else None, "готово к медленному морганию")
             self._show_progress(target, 0.72 * min(1.0, self.held / self.GESTURE_READY))
             return
+        self.gesture_last_valid = None
+        self._show_gesture(None)
         duration = self.dwell
         if target.token in {"pin", "send", "clear"}:
             duration = max(duration, 1.65)

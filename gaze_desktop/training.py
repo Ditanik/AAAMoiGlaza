@@ -244,10 +244,14 @@ class AccuracyRun:
         self.session = str(uuid.uuid4())
         self.missing = {"normal": 0, "head_shift": 0}
         self.done = False
+        bounds = getattr(profile, "keyboard_bounds", None)
+        key_size = getattr(profile, "keyboard_key_size", None)
+        self.hit_box = tuple(dimension / 2 for dimension in key_size) if key_size else (.045, .055)
+        self.targets = tuple((bounds[0]+x*bounds[2], bounds[1]+y*bounds[3]) for x, y in ACCURACY_TARGETS) if bounds else ACCURACY_TARGETS
 
     @property
     def target(self):
-        return None if self.done or self.waiting else ACCURACY_TARGETS[self.index]
+        return None if self.done or self.waiting else self.targets[self.index]
 
     def advance_pose(self, now):
         self.pose = "head_shift"
@@ -278,7 +282,7 @@ class AccuracyRun:
         self.frames.clear()
         self.index += 1
         self.started = now
-        if self.index == len(ACCURACY_TARGETS):
+        if self.index == len(self.targets):
             if self.pose == "normal":
                 self.waiting = True
             else:
@@ -287,7 +291,7 @@ class AccuracyRun:
     def report(self):
         blocks = {pose: [p for p in self.points if p.pose == pose] for pose in self.missing}
         measured = {
-            pose: evaluate(self.profile.model, points, self.size)
+            pose: evaluate(self.profile.model, points, self.size, hit_box=self.hit_box)
             for pose, points in blocks.items() if points
         }
         pose_change = None
@@ -305,9 +309,9 @@ class AccuracyRun:
             }
         return {
             "source": "camera",
-            "coverage": {pose: len(ACCURACY_TARGETS) - missed for pose, missed in self.missing.items()},
-            "expected_per_pose": len(ACCURACY_TARGETS),
+            "coverage": {pose: len(self.targets) - missed for pose, missed in self.missing.items()},
+            "expected_per_pose": len(self.targets),
             "active_model": measured,
             "observed_pose_change": pose_change,
-            "algorithms": algorithms(self.profile.training, self.points, self.size) if self.points else {},
+            "algorithms": algorithms(self.profile.training, self.points, self.size, hit_box=self.hit_box) if self.points else {},
         }
