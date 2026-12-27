@@ -1,0 +1,3 @@
+MediaPipe Face Landmarker, Apache License 2.0.
+https://ai.google.dev/edge/mediapipe/solutions/vision/face_landmarker
+https://github.com/google-ai-edge/mediapipe-samples/issues/407

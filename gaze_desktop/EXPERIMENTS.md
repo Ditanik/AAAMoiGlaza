@@ -1,4 +1,6 @@
-# Эксперименты AAAMoiGlaza
+# Ранние эксперименты AAAMoiGlaza
+
+Исторический отчёт по базе integration/gaze-desktop. Для текущей версии см. [проверки](VALIDATION.md) и [исследования](RESEARCH.md).
 
 ## Основа и архитектура
 
