@@ -116,3 +116,29 @@ class ResearchPanelTests(unittest.TestCase):
         moved = later | {"moving": True}
         self.panel.set_accuracy_history([earlier, moved])
         self.assertNotIn("в 2 сессиях", self.panel.repeatability_summary.text())
+
+    def test_tracker_controls_and_fixture_graphs(self):
+        events = []
+        self.panel.algorithm_changed.connect(events.append)
+        self.panel.calibration_requested.connect(lambda: events.append("calibration"))
+        self.panel.live_point_requested.connect(lambda: events.append("point"))
+        self.panel.accuracy_requested.connect(lambda: events.append("accuracy"))
+        self.panel.set_gaze_active("pose")
+        self.assertEqual(events, [])
+        self.panel.set_gaze_availability(can_calibrate=True, can_show_live=True, can_check=True)
+        self.panel.mapper.setCurrentIndex(self.panel.mapper.findData("linear"))
+        self.panel.calibration_button.click()
+        self.panel.live_point_button.click()
+        self.panel.compare_button.click()
+        self.assertEqual(events, ["linear", "calibration", "point", "accuracy"])
+        stats = {"median_px": 22, "errors_px": [22], "targets_xy": [[.5, .5]],
+                 "predicted_xy": [[.51, .5]], "rmse_px": 22, "jitter_px": 4}
+        self.panel.record_comparison({"source": "fixture",
+                                      "algorithms": {"linear": {"all": stats, "mapper_ms_p95": .21}}})
+        self.assertEqual(self.panel.comparison_source.currentData(), "fixture")
+        self.assertEqual(self.panel.comparison_table.item(0, 7).text(), "22.0")
+        self.panel.plot.resize(480, 200)
+        for mode in ("errors", "map", "speed"):
+            self.panel.plot_mode.setCurrentIndex(self.panel.plot_mode.findData(mode))
+            self.assertEqual(self.panel.plot.stats, stats)
+            self.assertFalse(self.panel.plot.grab().isNull())

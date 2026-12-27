@@ -12,7 +12,7 @@ import tempfile
 import numpy as np
 
 
-ALGORITHMS = ("linear", "ridge", "rbf", "idw")
+ALGORITHMS = ("linear", "ridge", "rbf", "idw", "pose")
 FEATURE_SCHEMA = "binocular-iris-face-pose-1"
 _SCALE_FLOOR = np.array([.024, .007, .026, .012, .13, .13, .13, .05, .05, .045])
 _DISTANCE_WEIGHTS = np.array([1., 1., .42, .42, .48, .48, .25, .35, .35, .42])
@@ -34,6 +34,7 @@ class Point:
     identifier: str = ""
     session: str = ""
     pose: str = ""
+    scatter: np.ndarray | None = None
 
     def __post_init__(self):
         x, y = map(float, self.xy)
@@ -44,6 +45,18 @@ class Point:
         if frames.shape[1] < 2:
             raise ValueError("At least two input features are required")
         object.__setattr__(self, "frames", frames)
+        if self.scatter is not None:
+            scatter = _array(self.scatter, ndim=2)
+            if (scatter.shape != (frames.shape[1],) * 2 or not np.allclose(scatter, scatter.T)
+                    or np.max(np.abs(scatter)) > 100 or np.linalg.eigvalsh(scatter).min() < -1e-8):
+                raise ValueError("Invalid fixation scatter")
+            object.__setattr__(self, "scatter", scatter)
+
+    def variation(self):
+        if self.scatter is not None:
+            return self.scatter
+        residual = self.frames - self.median
+        return residual.T @ residual / len(residual)
 
     @property
     def median(self) -> np.ndarray:
@@ -81,6 +94,10 @@ def _basis(z: np.ndarray, algorithm: str, anchors: np.ndarray) -> np.ndarray:
     columns = [np.ones(len(z)), x, y]
     if algorithm == "linear":
         return np.column_stack(columns)
+    if algorithm == "pose":
+        # Affine binocular + explicit pose/translation/scale. Unlike the
+        # polynomial estimator, this has no high-order extrapolation.
+        return np.column_stack((np.ones(len(z)), z))
     # The ocular response saturates toward the edge. Higher-order terms apply
     # to the pooled gaze axes only, with linear pose and scale compensation.
     columns.extend((x * x, x * y, y * y, x**3, x*x*y, x*y*y, y**3))
@@ -145,8 +162,13 @@ class GazeModel:
     def predict(self, features, quality: float = 1.) -> Prediction | None:
         if features is None:
             return None
-        row = np.asarray(features, dtype=float)
-        if row.shape != self.center.shape or not np.isfinite(row).all() or not np.isfinite(quality):
+        try:
+            row = np.asarray(features, dtype=float)
+            quality = float(quality)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if (row.shape != self.center.shape or not np.isfinite(row).all()
+                or np.any(np.abs(row) > 100) or not np.isfinite(quality)):
             return None
         mapped = self.predict_many(row, clipped=False)[0]
         z = (_coordinates(row, self.vertical_mix) - self.center) / self.scale
@@ -192,17 +214,38 @@ def _fit_coordinates(points, data, targets, algorithm, mix):
     if algorithm == "idw":
         coefficients = np.zeros((1, 2))
         score = 0.
+    elif algorithm == "pose":
+        basis = _basis(z, algorithm, z)
+        # Each fixation is one label. Penalize variation of the output
+        # within a fixation, not the number of frames observed at a target.
+        scatter = np.zeros((basis.shape[1], basis.shape[1]))
+        transform = _coordinates(np.eye(len(scale)), mix) / scale
+        for point in points:
+            scatter[1:, 1:] += transform.T @ point.variation() @ transform
+        penalty = np.full(basis.shape[1], .16)
+        penalty[:3] = (0., .035, .035)
+        penalty[3:5] = .8  # shrink inter-eye disagreement more strongly
+        gram = basis.T @ basis + np.diag(penalty) + scatter
+        projection = np.linalg.solve(gram, basis.T)
+        coefficients = projection @ targets
+        leverage = np.einsum("ij,ji->i", basis, projection)
+        residual = (basis @ coefficients - targets) / np.maximum(1e-6, 1. - leverage[:, None])
+        score = np.mean(np.sum(residual**2, axis=1))
     else:
         basis = _basis(z, algorithm, z)
         # One row per fixation gives each observed target equal weight
         # regardless of frame rate or dwell time.
         score, coefficients = _regress(basis, targets, algorithm, len(z))
     model = GazeModel(algorithm, center, scale, z, targets, coefficients, vertical_mix=mix)
-    jitter = [
-        np.mean(np.sum((rows - np.median(rows, axis=0))**2, axis=1))
-        for point in points if len(point.frames) > 1
-        for rows in (model.predict_many(point.frames, clipped=False),)
-    ]
+    if algorithm == "pose":
+        # Identical criterion from raw frames or persisted second moments.
+        jitter = [float(np.trace(coefficients.T @ scatter @ coefficients)) / len(points)]
+    else:
+        jitter = [
+            np.mean(np.sum((rows - np.median(rows, axis=0))**2, axis=1))
+            for point in points if len(point.frames) > 1
+            for rows in (model.predict_many(point.frames, clipped=False),)
+        ]
     # Prefer binocular mixing unless an alternative improves the stability
     # and label prediction of the same training fixations.
     adjusted = score * (1.03 if mix != .5 else 1.) + .65 * np.mean(jitter or [0.])
@@ -221,8 +264,12 @@ def evaluate(model: GazeModel, points, screen_size=(1920, 1080), *, hit_box=(.04
     radii = np.asarray(hit_box, dtype=float)
     if radii.shape != (2,) or not np.isfinite(radii).all() or np.any(radii <= 0):
         raise ValueError("Invalid hit box")
-    size = np.asarray(screen_size)
-    predicted = [model.predict_many(point.frames) for point in points]
+    size = np.asarray(screen_size, dtype=float)
+    if size.shape != (2,) or not np.isfinite(size).all() or np.any(size <= 0):
+        raise ValueError("Invalid screen geometry")
+    unbounded = [model.predict_many(point.frames, clipped=False) for point in points]
+    predicted = [np.clip(rows, 0., 1.) for rows in unbounded]
+    raw_delta = np.array([np.median(rows, axis=0) - point.xy for rows, point in zip(unbounded, points)])
     median = np.array([np.median(rows, axis=0) for rows in predicted])
     delta = median - np.array([point.xy for point in points])
     errors = np.linalg.norm(delta * size, axis=1)
@@ -242,6 +289,12 @@ def evaluate(model: GazeModel, points, screen_size=(1920, 1080), *, hit_box=(.04
     return {
         "count": len(points),
         "mean_px": float(errors.mean()),
+        "unclipped_mean_px": float(np.linalg.norm(raw_delta * size, axis=1).mean()),
+        "offscreen_frame_count": sum(int(np.any((rows < 0) | (rows > 1), axis=1).sum()) for rows in unbounded),
+        "rmse_px": float(np.sqrt(np.mean(errors**2))),
+        "diagonal_fraction": float(errors.mean() / np.linalg.norm(size)),
+        "targets_xy": [list(point.xy) for point in points],
+        "predicted_xy": median.tolist(),
         "median_px": float(np.median(errors)),
         "p90_px": float(np.percentile(errors, 90)),
         "p95_px": float(np.percentile(errors, 95)),
@@ -268,6 +321,7 @@ class Profile:
     previous: Profile | None = None
     keyboard_bounds: tuple[float, float, float, float] | None = None
     keyboard_key_size: tuple[float, float] | None = None
+    validation: dict | None = None
 
     @property
     def rollback(self) -> GazeModel | None:
@@ -319,7 +373,9 @@ def _read_model(raw: dict) -> GazeModel:
         raise ValueError("Invalid model")
     if len(center) != len(_SCALE_FLOOR) or anchors.shape[1] != len(center):
         raise ValueError("Incompatible feature schema")
-    if targets.shape != (len(anchors), 2) or bias.shape != (2,):
+    if (targets.shape != (len(anchors), 2) or bias.shape != (2,) or not 6 <= len(anchors) <= 90
+            or np.any(targets < 0) or np.any(targets > 1) or np.any(scale < 1e-6)
+            or any(np.abs(a).max() > 1e5 for a in (anchors, center, scale, coefficients, bias))):
         raise ValueError("Invalid model dimensions")
     columns = 1 if algorithm == "idw" else _basis(anchors[:1], algorithm, anchors).shape[1]
     if coefficients.shape != (columns, 2):
@@ -333,11 +389,12 @@ def _read_model(raw: dict) -> GazeModel:
 
 
 def _point_dict(point: Point) -> dict:
-    # Save the fixation median only. Short-lived camera observations and
-    # frames used for the live jitter measurement never leave memory.
+    # Median and a second moment suffice for pose fitting. No video,
+    # ordered feature trace or per-frame timestamps are persisted.
     return {
         "xy": point.xy,
         "frames": [point.median.tolist()],
+        "scatter": point.variation().tolist(),
         "identifier": point.identifier,
         "session": point.session,
         "pose": point.pose,
@@ -351,6 +408,7 @@ def _profile_dict(profile: Profile) -> dict:
         "screen_name": profile.screen_name,
         "keyboard_bounds": profile.keyboard_bounds,
         "keyboard_key_size": profile.keyboard_key_size,
+        "validation": profile.validation,
         "model": _model_dict(profile.model),
         "training": [_point_dict(point) for point in profile.training],
         "verification": [_point_dict(point) for point in profile.verification],
@@ -371,9 +429,16 @@ def _read_profile(raw: dict, previous: Profile | None = None) -> Profile:
         bounds, keys = keyboard_geometry(bounds, keys)
     elif keys is not None:
         raise ValueError("Invalid keyboard profile")
+    validation = raw.get("validation")
+    if validation is not None and (not isinstance(validation, dict) or any(
+            type(value) not in (int, float) or not np.isfinite(value) or value < 0
+            for value in validation.values())):
+        raise ValueError("Invalid validation summary")
+    if len({point.xy for point in training}) < 6 or len(training) > 90:
+        raise ValueError("Invalid number of anchors")
     return Profile(
         raw["camera_key"], tuple(raw["screen_size"]), model, training, verification,
-        raw["screen_name"], previous, bounds, keys,
+        raw["screen_name"], previous, bounds, keys, validation,
     )
 
 
@@ -402,7 +467,7 @@ class ProfileStore:
                 if entry and (entry.camera_key, entry.screen_size, entry.screen_name) != expected:
                     return None
             return profile
-        except (OSError, ValueError, TypeError, KeyError, IndexError, OverflowError):
+        except (OSError, ValueError, TypeError, KeyError, IndexError, OverflowError, np.linalg.LinAlgError, RecursionError):
             return None
 
     def save(self, profile: Profile) -> None:

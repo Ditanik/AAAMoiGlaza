@@ -115,6 +115,8 @@ class Calibration:
         self.failure_reason = ""
         self.game = None
         self.status = "collecting"
+        self.executor = None
+        self.pending_fit = None
         self.role = "train"
         self.progress = 0.
         self.message = _FIXATION_CUE
@@ -149,6 +151,10 @@ class Calibration:
         if _mode == "personalize" and _confirmed:
             self.training.extend(_confirmed)
             self._candidate_ready()
+
+    @classmethod
+    def quick(cls, screen_size, algorithm, baseline=None):
+        return cls(screen_size, algorithm, baseline, targets=_GRID)
 
     @classmethod
     def for_game(cls, screen_size, algorithm, game, baseline=None):
@@ -340,6 +346,8 @@ class Calibration:
             self._next_target()
         else:
             self._refine()
+        # During another camera preflight no target is visible yet.
+        self._target_since = None
         return self.status == "collecting"
 
     def _pause(self, now, duration=None):
@@ -373,6 +381,18 @@ class Calibration:
         now = time.monotonic() if timestamp is None else timestamp
         if self.status != "collecting":
             return
+        if self.pending_fit is not None:
+            if not self.pending_fit.done():
+                return
+            pending, self.pending_fit = self.pending_fit, None
+            try:
+                self.model = pending.result()
+            except (ValueError, ArithmeticError, np.linalg.LinAlgError):
+                self.failure_reason = "model_fit"
+                self._finish(False, "Не удалось построить модель. Попробуй другую серию точек.")
+                return
+            self._start_checks()
+            self._target_since = now
         if self.started_at is None:
             self.started_at = now
         self.elapsed_seconds = max(self.elapsed_seconds, now - self.started_at)
@@ -417,6 +437,8 @@ class Calibration:
     def consume(self, features, quality, timestamp, blink=False, *, camera_message="", fps=None):
         if self.status != "collecting":
             return
+        if not np.isfinite(timestamp):
+            return
         if self._last_timestamp is not None and timestamp <= self._last_timestamp:
             return
         if self._last_timestamp is not None:
@@ -448,7 +470,7 @@ class Calibration:
                 self.message = camera_message or "Проверь, что камера видит оба глаза"
             return
         features = np.asarray(features, dtype=float)
-        if features.ndim != 1 or len(features) < 2 or not np.isfinite(features).all():
+        if features.shape != (10,) or not np.isfinite(features).all():
             self._count("missing")
             self._gap = True
             return
@@ -523,18 +545,25 @@ class Calibration:
                     return
                 center = np.clip(self._region - offset, 0., 1.)
                 self.model = base.model.repaired(center, offset)
+            elif self.executor is not None:
+                self.pending_fit = self.executor.submit(fit, self._fit_points(), self.algorithm)
+                self.message = "Обучаю персональную модель…"
+                return
             else:
                 self.model = fit(self._fit_points(), self.algorithm)
         except (ValueError, np.linalg.LinAlgError):
             self.failure_reason = "model_fit"
             self._finish(False, "Из собранных точек не получилась устойчивая оценка взгляда.")
             return
+        self._start_checks()
+
+    def _start_checks(self):
         self.role = "check"
         self.message = "Проверим, как взгляд попадает в новые точки"
         self._phase_targets = deque(self._check_targets())
         self._phase_goal = len(self._phase_targets)
         self._next_target()
-        if self.target is None:
+        if self._target is None:
             self.failure_reason = "insufficient_checks"
             self._finish(False, "Не удалось подобрать контрольные точки.")
 
@@ -772,4 +801,8 @@ class Calibration:
             camera_key, self.screen_size, self.model, tuple(self._fit_points()),
             tuple(self.verification), screen_name, previous,
             self.keyboard_bounds, self.keyboard_key_size,
+            {key: self.report[key] for key in (
+                "seconds", "rounds", "count", "mean_px", "median_px", "p90_px", "p95_px",
+                "rmse_px", "hit_rate", "jitter_px", "repeat_center_error_px",
+            ) if key in self.report},
         )

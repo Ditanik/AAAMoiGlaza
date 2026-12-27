@@ -1,5 +1,6 @@
 import argparse
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import json
 import math
@@ -21,6 +22,7 @@ from aaaglaza.gaze.smoothing import OneEuroSmoother
 
 from .benchmark import PHRASES, CameraCheck, MeasurementHistory, RuntimeMetrics, algorithms, synthetic_fixture, typing_metrics
 from .calibration import Calibration
+from .live import LiveView, WindowsPointer
 from .models import ALGORITHMS, ProfileStore, fit
 from .research import ResearchPanel
 from .styles import stylesheet
@@ -31,7 +33,7 @@ from .vision import Camera
 
 MIN_CONFIDENCE = .48
 ALGORITHM_NAMES = {
-    "linear": "Линейная геометрия", "ridge": "Ridge", "rbf": "RBF", "idw": "IDW",
+    "linear": "Линейная геометрия", "ridge": "Ridge", "rbf": "RBF", "idw": "IDW", "pose": "Поза + стабильность",
 }
 
 
@@ -157,6 +159,7 @@ class TargetSurface(QWidget):
             action.deleteLater()
         for index, (title, callback) in enumerate(actions):
             self._action_layout.addWidget(button(title, callback, primary=index == 0))
+        self.setCursor(Qt.CursorShape.ArrowCursor if actions else Qt.CursorShape.BlankCursor)
         self._actions.setVisible(bool(actions))
         self.layout_actions()
 
@@ -321,6 +324,7 @@ class MainWindow(QMainWindow):
         self.last_accuracy = {}
         self.last_camera_check = {}
         self.last_synthetic = {}
+        self.synthetic_job = None
         self.camera_check = None
         self.research_candidate = None
         self.practice_model = None
@@ -330,6 +334,9 @@ class MainWindow(QMainWindow):
         self.game_fixations = []
         self.last_typing = {}
         self.typing_trial = None
+        self.live = None
+        self.workers = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gaze-fit")
+        self.scoring = None
         self.surface = None
         self.run = None
         self.surface_opened = 0.0
@@ -338,6 +345,7 @@ class MainWindow(QMainWindow):
         self.calibration_started = False
         self.run_kind = ""
         self.exercise = None
+        self.game_profile = None
         self.closing = False
         self.maximized_before_fullscreen = False
         self.screen = QApplication.primaryScreen()
@@ -353,13 +361,14 @@ class MainWindow(QMainWindow):
         self.position_window(restore=True)
         self.update_style()
         self.pick_camera(self.camera_index.currentIndex())
-        self.navigate("input" if self.profile else "setup")
+        self.navigate("input" if self.profile and camera_enabled else "setup")
         self.timer = QTimer(self, interval=16)
         self.timer.timeout.connect(self.poll)
         self.timer.start()
         for key in ("Esc", "Ctrl+Shift+F12"):
             shortcut = QShortcut(QKeySequence(key), self)
-            shortcut.setContext(Qt.ShortcutContext.ApplicationShortcut)
+            shortcut.setContext(Qt.ShortcutContext.WindowShortcut if key == "Esc"
+                                else Qt.ShortcutContext.ApplicationShortcut)
             shortcut.activated.connect(self.stop_action)
         fullscreen_key = QShortcut(QKeySequence("F11"), self)
         fullscreen_key.activated.connect(self.toggle_fullscreen)
@@ -493,9 +502,9 @@ class MainWindow(QMainWindow):
         else:
             self.setup_grid.setColumnStretch(0, 56)
             self.setup_grid.setColumnStretch(1, 44)
-            self.setup_grid.addWidget(camera, 0, 0, 2, 1)
+            self.setup_grid.addWidget(camera, 0, 0)
             self.setup_grid.addWidget(calibration, 0, 1)
-            self.setup_grid.addWidget(options, 1, 1)
+            self.setup_grid.addWidget(options, 1, 0, 1, 2)
 
     def setup_page(self):
         page = QWidget()
@@ -531,17 +540,30 @@ class MainWindow(QMainWindow):
             camera_layout.addWidget(button("Настройки драйвера", self.open_driver_settings))
         self.camera_status = label("", "small", True)
         camera_layout.addWidget(self.camera_status)
-        layout.addWidget(camera_card, 0, 0, 2, 1)
+        camera_layout.addWidget(label(
+            "Видео обрабатывается локально и не записывается. MediaPipe предупреждает о передаче Google "
+            "метрик работы библиотеки. Включай камеру, если согласен.", "small", True))
+        layout.addWidget(camera_card, 0, 0)
 
         calibration_card, calibrate = panel()
         calibrate.addWidget(label("Подстрой взгляд", "sectionTitle"))
-        calibrate.addWidget(label("Поймай светлячков взглядом. После игры приложение проверит точность на новых целях.", "description", True))
+        calibrate.addWidget(label("Выбери метод и пройди калибровку. Затем смотри на новые цели для проверки точности.", "description", True))
         self.calibrate_button = button("Калибровка со Светлячком", lambda: self.start_calibration("firefly"), primary=True)
-        self.standard_calibration = button("Обычные точки", lambda: self.start_calibration("full"))
+        self.quick_button = button("Быстрая · 9 точек", lambda: self.start_calibration("quick"))
+        self.standard_calibration = button("Расширенная · 12 точек и поза", lambda: self.start_calibration("full"))
         self.drift_button = button("Уточнить центр", lambda: self.start_calibration("drift"))
         self.calibration_result = label("", "small", True)
+        self.setup_algorithm = QComboBox()
+        self.setup_algorithm.setAccessibleName("Метод взгляда")
+        for identifier in ALGORITHMS:
+            self.setup_algorithm.addItem(ALGORITHM_NAMES[identifier], identifier)
+        self.setup_algorithm.currentIndexChanged.connect(lambda _: self.select_algorithm(self.setup_algorithm.currentData()))
+        calibrate.addWidget(self.setup_algorithm)
         calibrate.addWidget(self.calibrate_button)
+        calibrate.addWidget(self.quick_button)
         calibrate.addWidget(self.standard_calibration)
+        self.live_button = button("Показать точку взгляда", self.start_live)
+        calibrate.addWidget(self.live_button)
         calibrate.addWidget(button("Открыть игры", lambda: self.navigate("training")))
         calibrate.addWidget(self.drift_button)
         calibrate.addWidget(self.calibration_result)
@@ -579,7 +601,13 @@ class MainWindow(QMainWindow):
         option_layout.addWidget(self.external_option)
         option_layout.addWidget(self.dim_calibration)
         option_layout.addLayout(delay)
-        layout.addWidget(options, 1, 1)
+        self.pointer_button = button("Управление мышью · F8 / Esc", self.start_pointer)
+        self.allow_clicks = QCheckBox("Нажимать при фиксации взгляда")
+        if sys.platform == "win32":
+            option_layout.addWidget(self.allow_clicks)
+            option_layout.addWidget(self.pointer_button)
+            option_layout.addWidget(label("Только с проверенным профилем. F8 — пуск или пауза, Esc — отключить. Для отмены выбора отведи взгляд.", "small", True))
+        layout.addWidget(options, 1, 0, 1, 2)
         layout.setColumnStretch(0, 56)
         layout.setColumnStretch(1, 44)
         self.setup_grid = layout
@@ -593,7 +621,7 @@ class MainWindow(QMainWindow):
         layout = QGridLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(12)
-        self.mouse_training = QCheckBox("Управление мышью для обычных игр")
+        self.mouse_training = QCheckBox("Демонстрация мышью · без отслеживания взгляда")
         layout.addWidget(self.mouse_training, 0, 0, 1, 2)
         for i, (code, (title, description)) in enumerate(GAMES.items()):
             frame, column = panel()
@@ -628,6 +656,9 @@ class MainWindow(QMainWindow):
         self.research.try_requested.connect(self.try_research_method)
         self.research.trial_requested.connect(self.start_research_trial)
         self.research.compare_requested.connect(self.start_accuracy)
+        self.research.algorithm_changed.connect(self.select_algorithm)
+        self.research.calibration_requested.connect(lambda: self.start_calibration("full"))
+        self.research.live_point_requested.connect(self.start_live)
         for record in self.history.records["typing"]:
             self.research.record_trial(record)
         self.research.set_accuracy_history(self.history.records["accuracy"])
@@ -638,10 +669,10 @@ class MainWindow(QMainWindow):
         for identifier in ALGORITHMS:
             self.algorithm.addItem(ALGORITHM_NAMES[identifier], identifier)
         self.algorithm.setCurrentIndex(max(0, self.algorithm.findData(
-            self.settings.value("algorithm", "ridge", type=str))))
+            self.settings.value("algorithm", "pose", type=str))))
         self.algorithm.currentIndexChanged.connect(self.change_algorithm)
         model_controls = QHBoxLayout()
-        model_controls.addWidget(label("Метод калибровки"))
+        model_controls.addWidget(label("Метод взгляда"))
         model_controls.addWidget(self.algorithm, 1)
         self.repair_zone = QComboBox()
         for text, xy in (("Слева вверху", (.22, .25)), ("Справа вверху", (.78, .25)),
@@ -677,7 +708,8 @@ class MainWindow(QMainWindow):
         column.addWidget(self.typing_summary)
         actions = QGridLayout()
         actions.addWidget(button("Диагностика камеры", self.start_camera_check), 0, 0)
-        actions.addWidget(button("Сравнить на примере", self.run_synthetic_check), 0, 1)
+        self.synthetic_button = button("Сравнить на примере", self.queue_synthetic_check)
+        actions.addWidget(self.synthetic_button, 0, 1)
         self.accuracy_button = button("Проверить взгляд", self.start_accuracy)
         actions.addWidget(self.accuracy_button, 1, 0)
         self.moving_accuracy_button = button("Проверить движущуюся точку", lambda: self.start_accuracy(moving=True))
@@ -746,6 +778,12 @@ class MainWindow(QMainWindow):
 
     def load_profile(self):
         self.profile = self.store.load(self.camera_key, self.size_px, self.screen.name())
+        if self.profile is None and self.store.path(self.camera_key, self.size_px, self.screen.name()).exists():
+            self.calibration_result.setText("Сохранённый профиль повреждён или несовместим. Нужна новая калибровка.")
+        elif self.profile and not self.profile.validation:
+            self.calibration_result.setText("Старый профиль без отчёта. Для системной мыши пройди новую калибровку.")
+        else:
+            self.calibration_result.clear()
         if self.profile:
             self.algorithm.blockSignals(True)
             self.algorithm.setCurrentIndex(self.algorithm.findData(self.profile.model.algorithm))
@@ -756,6 +794,14 @@ class MainWindow(QMainWindow):
     def update_profile_controls(self):
         screen_profile = self.profile and not self.profile.keyboard_bounds
         self.drift_button.setEnabled(bool(screen_profile))
+        self.pointer_button.setEnabled(bool(screen_profile and self.profile.validation))
+        self.live_button.setEnabled(bool(self.profile or self.research_candidate))
+        self.setup_algorithm.blockSignals(True)
+        self.setup_algorithm.setCurrentIndex(self.algorithm.currentIndex())
+        self.setup_algorithm.blockSignals(False)
+        self.research.set_gaze_active(self.algorithm.currentData())
+        self.research.set_gaze_availability(can_calibrate=True, can_show_live=self.live_button.isEnabled(),
+                                            can_check=self.live_button.isEnabled())
         self.repair_button.setEnabled(bool(screen_profile))
         self.personalize_button.setEnabled(bool(screen_profile))
         self.rollback.setEnabled(bool(self.profile and self.profile.rollback))
@@ -767,6 +813,8 @@ class MainWindow(QMainWindow):
         self.learn_game_button.setVisible(bool(self.game_fixations))
         if self.profile:
             text = f"Активная модель · {ALGORITHM_NAMES[self.profile.model.algorithm]}"
+            if self.profile.validation and "median_px" in self.profile.validation:
+                text += f" · медиана на проверке {self.profile.validation['median_px']:.0f} px"
             if self.profile.keyboard_bounds:
                 text += " · область клавиатуры"
         elif self.research_candidate:
@@ -775,10 +823,20 @@ class MainWindow(QMainWindow):
             text = "Модели взгляда пока нет. Можно проверить камеру или сравнить методы на примере."
         self.model_note.setText(text)
 
+    def select_algorithm(self, name):
+        index = self.algorithm.findData(name)
+        if index >= 0:
+            self.algorithm.setCurrentIndex(index)
+
     def change_algorithm(self, _index):
         self.settings.setValue("algorithm", self.algorithm.currentData())
-        self.model_note.setText("Метод применится после новой калибровки. " + (
-            f"Сейчас работает {ALGORITHM_NAMES[self.profile.model.algorithm]}." if self.profile else ""))
+        self.setup_algorithm.blockSignals(True)
+        self.setup_algorithm.setCurrentIndex(self.algorithm.currentIndex())
+        self.setup_algorithm.blockSignals(False)
+        self.research.set_gaze_active(self.algorithm.currentData())
+        self.model_note.setText("Выбранный метод используется для точки, проверки и новой калибровки. " + (
+            f"Сохранённый профиль для ввода и мыши · {ALGORITHM_NAMES[self.profile.model.algorithm]}."
+            if self.profile else "Сначала пройди калибровку."))
 
     def toggle_camera(self):
         self.camera_enabled = not self.camera_enabled or bool(self.camera and self.camera.error)
@@ -852,8 +910,12 @@ class MainWindow(QMainWindow):
         }
         self.title.setText(titles[page])
         self.hint.setText(hints[page])
-        if page == "training" and not self.profile:
-            self.mouse_training.setChecked(True)
+        if page == "training":
+            base = self.profile or self.research_candidate
+            if not base or base.keyboard_bounds:
+                self.mouse_training.setChecked(True)
+            elif not self.profile:
+                self.announce("Есть только пробная модель. Сними отметку демонстрации мышью, чтобы проверить её в игре.")
         if page == "input":
             QTimer.singleShot(0, self.check_keyboard_placement)
         elif page == "research":
@@ -879,7 +941,11 @@ class MainWindow(QMainWindow):
         widget.setFocus()
 
     def open_surface(self):
+        self.close_live()
         self.typing.emergency_stop()
+        self.cancel_typing_trial()
+        if isinstance(self.run, Calibration):
+            self.run.executor = self.workers
         self.surface = TargetSurface(self, extra_dim=self.dim_calibration.isChecked(), game=getattr(self.run, "game", None))
         self.surface.canceled.connect(self.stop_action)
         self.surface.continued.connect(self.advance_pose)
@@ -894,12 +960,19 @@ class MainWindow(QMainWindow):
             self.surface.set_actions(("Вернуться", self.stop_action))
         self.show_on_screen(self.surface)
 
+    def return_to_setup(self):
+        self.close_surface()
+        self.navigate("setup")
+        self.page_scrolls["setup"].ensureWidgetVisible(self.camera_toggle)
+
     def pause_calibration(self):
         if isinstance(self.run, Calibration) and self.calibration_started:
             self.run.toggle_pause(time.monotonic())
             self.advance_run(time.monotonic())
 
     def start_calibration(self, kind):
+        if self.surface or self.exercise:
+            return
         try:
             if kind == "drift":
                 self.run = Calibration.drift(self.size_px, self.profile)
@@ -907,6 +980,8 @@ class MainWindow(QMainWindow):
                 self.run = Calibration.repair(self.size_px, self.profile, self.repair_zone.currentData())
             elif kind == "personalize":
                 self.run = Calibration.personalize(self.size_px, self.profile)
+            elif kind == "quick":
+                self.run = Calibration.quick(self.size_px, self.algorithm.currentData(), self.profile)
             elif kind in ("firefly", "comet"):
                 self.run = Calibration.for_game(self.size_px, self.algorithm.currentData(), kind, self.profile)
             else:
@@ -997,13 +1072,17 @@ class MainWindow(QMainWindow):
                     result = ("Жесты настроены для этой области клавиатуры. Нажми «Продолжить»."
                               if self.run_kind == "keyboard" else "Калибровка сохранена. Можно перейти к вводу.")
                 self.profile = next_profile
+                self.mouse_training.setChecked(False)
+                self.select_algorithm(next_profile.model.algorithm)
                 self.research_candidate = None
                 self.calibration_attempts = 0
         else:
             self.calibration_attempts += 1
             training = tuple(run.training)
-            if run.model is not None and len({point.xy for point in training}) >= 6:
+            if (run.model is not None and len({point.xy for point in training}) >= 6
+                    and run.mode in ("full", "keyboard") and len(run.verification) >= 4):
                 self.research_candidate = SimpleNamespace(model=run.model, training=training, revision=run.session,
+                    verification=tuple(run.verification), validation={"seconds": run.elapsed_seconds},
                     keyboard_bounds=run.keyboard_bounds, keyboard_key_size=run.keyboard_key_size)
             if self.calibration_attempts >= 2:
                 result += " Сделай перерыв. Диагностика камеры доступна в «Исследовании»."
@@ -1019,9 +1098,15 @@ class MainWindow(QMainWindow):
         surface.details = self.calibration_details(run.report)
         surface.set_target(None, result)
         if run.status == "passed":
-            surface.set_actions(("К вводу", self.open_calibrated_input), ("Закрыть", self.close_surface))
+            surface.set_actions(("Показать точку", self.after_calibration_live), ("К вводу", self.open_calibrated_input),
+                                ("Закрыть", self.close_surface))
         elif run.can_retry:
-            surface.set_actions(("Повторить проблемные точки", self.retry_calibration), ("Закрыть", self.close_surface))
+            actions = [("Повторить точки", self.retry_calibration)]
+            if self.research_candidate and self.research_candidate.revision == run.session:
+                actions.append(("Пробная точка", self.after_calibration_live))
+            surface.set_actions(*actions, ("Закрыть", self.close_surface))
+        elif self.research_candidate and self.research_candidate.revision == run.session:
+            surface.set_actions(("Пробная точка", self.after_calibration_live), ("Закрыть", self.close_surface))
         else:
             surface.set_actions(("Закрыть", self.close_surface))
 
@@ -1036,6 +1121,11 @@ class MainWindow(QMainWindow):
         counts = capture.get("counts", {})
         return f"Пригодные кадры {counts.get('valid', 0)} из {counts.get('delivered', 0)}"
 
+    def after_calibration_live(self):
+        candidate = self.research_candidate if self.run.status != "passed" else None
+        self.close_surface()
+        self.start_live(base=candidate)
+
     def open_calibrated_input(self):
         self.close_surface()
         self.navigate("input")
@@ -1046,6 +1136,7 @@ class MainWindow(QMainWindow):
             return
         self.surface.showing_result = False
         self.surface.details = ""
+        self.surface.set_target(None, "Повторная проверка камеры")
         self.surface.set_actions(("Вернуться", self.stop_action))
         self.calibration_started = False
         self.calibration_ready_frames.clear()
@@ -1060,11 +1151,74 @@ class MainWindow(QMainWindow):
             self.announce("Не удалось сохранить предыдущую модель.")
             return
         self.profile = previous
+        self.select_algorithm(previous.model.algorithm)
+        self.smoother.reset()
         self.update_profile_controls()
         self.announce("Предыдущая модель восстановлена.")
 
+    def selected_model(self, base=None):
+        base = base or self.profile or self.research_candidate
+        if base is None or base.model.algorithm == self.algorithm.currentData():
+            return base
+        try:
+            model = fit(base.training, self.algorithm.currentData())
+        except (ValueError, ArithmeticError):
+            self.announce("Для этого метода нужна новая калибровка.")
+            return None
+        return SimpleNamespace(model=model, training=base.training, verification=getattr(base, "verification", ()),
+            revision=self.profile_revision(base), keyboard_bounds=base.keyboard_bounds,
+            keyboard_key_size=base.keyboard_key_size, validation=getattr(base, "validation", None))
+
+    def start_live(self, *, base=None):
+        if self.surface or self.exercise or not self.camera_ready():
+            return
+        self.live_base = base or self.profile or self.research_candidate
+        tested = self.selected_model(self.live_base)
+        if tested is None:
+            self.announce("Сначала собери калибровочные точки.")
+            return
+        self.close_live()
+        self.typing.emergency_stop()
+        name = ALGORITHM_NAMES[tested.model.algorithm]
+        if tested is not self.profile:
+            name += " · пробная"
+        self.live = LiveView(self.screen, tested.model, name)
+        self.live.closed.connect(self.close_live)
+        self.live.switch.connect(self.switch_live)
+        self.show_on_screen(self.live)
+
+    def switch_live(self, step):
+        self.algorithm.setCurrentIndex((self.algorithm.currentIndex() + step) % self.algorithm.count())
+        tested = self.selected_model(self.live_base)
+        if tested:
+            name = ALGORITHM_NAMES[tested.model.algorithm]
+            self.live.replace_model(tested.model, name if tested is self.profile else name + " · пробная")
+
+    def start_pointer(self):
+        if (sys.platform != "win32" or self.surface or self.exercise or not self.profile
+                or self.profile.keyboard_bounds or not self.profile.validation or not self.camera_ready()):
+            return
+        self.close_live()
+        self.typing.emergency_stop()
+        self.live = LiveView(self.screen, self.profile.model, ALGORITHM_NAMES[self.profile.model.algorithm],
+                             pointer=WindowsPointer(), dwell=self.dwell.value(), clicks=self.allow_clicks.isChecked())
+        self.allow_clicks.setChecked(False)
+        self.live.closed.connect(self.close_live)
+        self.live.setGeometry(self.screen.geometry())
+        self.live.show()
+
+    def close_live(self):
+        if self.live:
+            view, self.live = self.live, None
+            view.hide()
+            view.deleteLater()
+            self.smoother.reset()
+            self.last_prediction = None
+
     def start_accuracy(self, *, moving=False):
-        tested_model = self.profile or self.research_candidate
+        if self.surface or self.exercise:
+            return
+        tested_model = self.selected_model()
         if tested_model is None:
             self.announce("Сейчас доступны диагностика камеры и сравнение на примере.")
             return
@@ -1159,12 +1313,33 @@ class MainWindow(QMainWindow):
             message += " Посмотри, что перекрывает глаза на предпросмотре."
         self.camera_check_summary.setText(message)
 
+    def queue_synthetic_check(self):
+        if self.synthetic_job is not None:
+            return
+        self.synthetic_button.setEnabled(False)
+        self.synthetic_size = self.size_px
+        self.synthetic_job = self.workers.submit(algorithms, *synthetic_fixture(), self.synthetic_size)
+        self.synthetic_summary.setText("Сравниваю методы на одинаковых искусственных данных…")
+
     def run_synthetic_check(self):
-        training, checks = synthetic_fixture()
-        self.last_synthetic = algorithms(training, checks, self.size_px)
-        self.research.record_comparison({"source": "synthetic", "algorithms": self.last_synthetic})
+        if self.synthetic_job is not None:
+            job, self.synthetic_job = self.synthetic_job, None
+            self.synthetic_button.setEnabled(True)
+            if self.synthetic_size != self.size_px:
+                self.synthetic_summary.setText("Размер экрана изменился. Повтори сравнение.")
+                return
+            try:
+                self.last_synthetic = job.result()
+            except (ValueError, ArithmeticError, RuntimeError) as error:
+                self.synthetic_summary.setText(f"Не удалось сравнить модели. {error}")
+                return
+        else:
+            self.last_synthetic = algorithms(*synthetic_fixture(), self.size_px)
+        self.research.tabs.setCurrentIndex(3)
+        self.page_scrolls["research"].verticalScrollBar().setValue(0)
+        self.research.record_comparison({"source": "synthetic", "screen_size": self.size_px, "algorithms": self.last_synthetic})
         model_results = " · ".join(f"{ALGORITHM_NAMES[name]} {record['all']['median_px']:.0f} px"
-                                   for name, record in self.last_synthetic.items())
+                                   for name, record in self.last_synthetic.items() if "all" in record)
         self.synthetic_summary.setText(f"Медиана на искусственном примере · {model_results}")
 
     def advance_pose(self):
@@ -1173,22 +1348,35 @@ class MainWindow(QMainWindow):
 
     def start_exercise(self, mode):
         mouse = self.mouse_training.isChecked()
-        if not mouse and not self.camera_ready():
+        if self.surface or self.exercise or (not mouse and not self.camera_ready()):
             return
+        self.game_profile = None if mouse else self.selected_model()
+        if not mouse and (not self.game_profile or self.game_profile.keyboard_bounds):
+            self.announce("Для управления игрой нужна калибровка всего экрана. Можно явно выбрать мышь.")
+            return
+        self.close_live()
+        self.smoother.reset()
         self.typing.emergency_stop()
         self.exercise = Exercise(mode)
+        self.exercise.trial = bool(not mouse and self.game_profile is not self.profile)
         self.exercise.use_mouse = mouse
         self.exercise.finished.connect(self.finish_exercise)
         self.exercise.exit_requested.connect(self.close_exercise)
         self.show_on_screen(self.exercise)
 
     def finish_exercise(self, result):
-        self.last_exercise = result
-        self.game_result.setText(f"{GAMES[result['mode']][0]} · очки {result['score']} · время с целью {result['inside_seconds']:.1f} с")
+        self.last_exercise = dict(result)
+        if self.game_profile:
+            self.last_exercise.update(algorithm=self.game_profile.model.algorithm,
+                                      trial=self.game_profile is not self.profile)
+        detail = (f"возвратов мяча {result['paddle_returns']}" if result['mode'] == "arkanoid"
+                  else f"время с целью {result['inside_seconds']:.1f} с")
+        self.game_result.setText(f"{GAMES[result['mode']][0]} · очки {result['score']} · {detail}")
 
     def close_exercise(self):
         if self.exercise:
             exercise, self.exercise = self.exercise, None
+            self.game_profile = None
             exercise.timer.stop()
             points = tuple(exercise.accepted_fixations)
             if points:
@@ -1215,6 +1403,9 @@ class MainWindow(QMainWindow):
         self.open_surface()
 
     def close_surface(self):
+        if self.scoring:
+            self.scoring.cancel()
+            self.scoring = None
         if self.surface:
             surface, self.surface = self.surface, None
             surface.passive_close = True
@@ -1227,6 +1418,7 @@ class MainWindow(QMainWindow):
         self.smoother.reset()
 
     def stop_action(self):
+        self.close_live()
         if self.exercise:
             self.close_exercise()
         elif self.surface:
@@ -1326,11 +1518,15 @@ class MainWindow(QMainWindow):
             self.announce("Отчёт сохранён. В нём только измерения и количество действий.")
 
     def poll(self):
+        if self.synthetic_job is not None and self.synthetic_job.done():
+            self.run_synthetic_check()
         now = time.monotonic()
+        if self.live:
+            self.live.tick(now)
         if self.camera:
-            self.camera.preview = self.current_page == "setup" and self.surface is None and self.exercise is None
+            self.camera.preview = self.current_page == "setup" and self.surface is None and self.exercise is None and self.live is None
         observation = self.camera.snapshot() if self.camera and not self.camera_retired else None
-        if observation and observation.timestamp > self.last_frame and now - observation.timestamp < .35:
+        if observation and observation.timestamp > self.last_frame and 0 <= now - observation.timestamp < .35:
             self.latest, self.last_frame = observation, observation.timestamp
             self.runtime.record(observation, now)
             if self.typing_trial:
@@ -1354,12 +1550,19 @@ class MainWindow(QMainWindow):
             self.last_status_update = now
 
     def handle_frame(self, observation):
+        if self.live:
+            self.live.observe(observation, time.monotonic())
+            return
         if self.surface:
-            if self.surface.showing_result or not self.surface_has_focus():
+            if self.surface.showing_result or self.surface_blurred is not None or not self.surface_has_focus():
                 return
             if not self.calibration_started:
-                if observation.features is not None and not observation.closed and observation.quality >= .56:
+                if (observation.features is not None and not observation.closed and not any(observation.eye_closed)
+                        and len(observation.features) == 10 and all(map(math.isfinite, observation.features))
+                        and observation.quality >= .56 and observation.timestamp >= self.surface_opened):
                     self.calibration_ready_frames.append(observation.timestamp)
+                else:
+                    self.calibration_ready_frames.clear()
                 return
             if not self.surface.accepts_samples(observation.timestamp):
                 return
@@ -1367,7 +1570,8 @@ class MainWindow(QMainWindow):
             self.run.consume(observation)
             return
         if self.run:
-            self.run.consume(observation.features, observation.quality, observation.timestamp, observation.closed,
+            self.run.consume(observation.features, observation.quality, observation.timestamp,
+                             observation.closed or any(observation.eye_closed),
                              camera_message=observation.message, fps=observation.capture_fps)
             return
         if self.exercise and self.exercise.use_mouse:
@@ -1379,7 +1583,7 @@ class MainWindow(QMainWindow):
         if not self.exercise and (self.current_page != "input" or self.windowHandle().screen() is not self.screen):
             self.typing.reset_gaze()
             return
-        profile = self.practice_model or self.profile
+        profile = self.game_profile if self.exercise else (self.practice_model or self.profile)
         if not profile:
             if self.exercise:
                 self.deliver_game_observation(None, observation)
@@ -1400,8 +1604,10 @@ class MainWindow(QMainWindow):
                 self.last_prediction = observation.timestamp
         if self.exercise:
             if position:
-                rect = self.screen.geometry()
-                position = (position[0] - rect.x(), position[1] - rect.y())
+                origin = self.exercise.mapToGlobal(QPoint(0, 0))
+                position = (position[0] - origin.x(), position[1] - origin.y())
+                if self.exercise.windowHandle().screen() is not self.screen:
+                    position = None
             self.deliver_game_observation(position, observation)
         else:
             if position:
@@ -1430,11 +1636,14 @@ class MainWindow(QMainWindow):
         if not self.surface_has_focus():
             if self.surface_blurred is None:
                 self.surface_blurred = now
+                self.calibration_ready_frames.clear()
                 if isinstance(self.run, Calibration) and self.calibration_started and not self.run.paused:
                     self.run.toggle_pause(now)
             surface.camera_line = "Нажми на окно, чтобы продолжить."
             surface.update()
             return
+        if self.surface_blurred is not None and isinstance(self.run, AccuracyRun):
+            self.run.refocus(now)
         self.surface_blurred = None
         camera_recent = self.latest is not None and now - self.latest.timestamp < .6
         camera_message = self.latest.message if camera_recent else "От камеры нет свежих кадров."
@@ -1443,6 +1652,12 @@ class MainWindow(QMainWindow):
         if camera_fps is not None:
             surface.camera_line += f"  •  {camera_fps:.0f} кадр/с"
         if not self.calibration_started:
+            if not self.camera_enabled and self.latest is None:
+                surface.set_target(None, "Камера выключена. Включи её в настройках.")
+                surface.set_actions(("К настройке камеры", self.return_to_setup))
+                return
+            if self.camera and self.camera.error:
+                surface.camera_line = str(self.camera.error)
             recent = [t for t in self.calibration_ready_frames if now - t <= .85]
             if len(recent) >= 3 and recent[-1] - recent[0] >= .065:
                 self.calibration_started = True
@@ -1467,8 +1682,21 @@ class MainWindow(QMainWindow):
         run.tick(now)
         if isinstance(run, AccuracyRun):
             if run.done:
-                self.last_accuracy = run.report()
-                self.last_accuracy["model_status"] = "active" if self.profile else "research_candidate"
+                if self.scoring is None:
+                    self.surface.set_target(None, "Сравниваю методы на одних и тех же кадрах…")
+                    self.scoring = self.workers.submit(run.report)
+                    return
+                if not self.scoring.done():
+                    return
+                try:
+                    self.last_accuracy = self.scoring.result()
+                except (ValueError, ArithmeticError, RuntimeError) as error:
+                    self.close_surface()
+                    self.announce(f"Сравнение не завершено. {error}")
+                    return
+                self.last_accuracy["runtime"] = dict(self.performance)
+                self.last_accuracy["model_status"] = ("active" if run.profile is self.profile else
+                                                      "refit" if self.profile else "research_candidate")
                 self.last_accuracy["profile_revision"] = self.profile_revision(run.profile)
                 self.last_accuracy["app_session"] = self.session
                 normal = self.last_accuracy["active_model"].get("normal")
@@ -1480,6 +1708,7 @@ class MainWindow(QMainWindow):
                 chunks.append(f"Контрольные наблюдения {sum(coverage.values())}/{2 * self.last_accuracy['expected_per_pose']}")
                 self.accuracy_summary.setText("\n".join(chunks))
                 self.research.record_comparison(self.last_accuracy)
+                self.research.tabs.setCurrentIndex(3)
                 history_report = {
                     "profile_revision": self.last_accuracy["profile_revision"], "coverage": coverage,
                     "normal": normal, "head_shift": shifted, "moving": run.moving,
@@ -1491,6 +1720,7 @@ class MainWindow(QMainWindow):
                 self.research.set_accuracy_history(self.history.records["accuracy"])
                 self.close_surface()
                 self.navigate("research")
+                self.page_scrolls["research"].verticalScrollBar().setValue(0)
                 if normal and (normal["hit_rate"] < .60 or normal["median_px"] > .07 * self.size_px[0]):
                     self.typing.emergency_stop()
                     self.announce("В этой серии взгляд часто проходил мимо цели. Результат и покрытие записаны в отчёт.")
@@ -1554,6 +1784,7 @@ class MainWindow(QMainWindow):
         self.closing = True
         self.stop_action()
         self.timer.stop()
+        self.workers.shutdown(wait=False, cancel_futures=True)
         if self.camera and self.camera.isRunning():
             self.camera.stop()
             self.camera.finished.connect(self.close)
@@ -1564,13 +1795,17 @@ class MainWindow(QMainWindow):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="АААМоиГлаза")
-    parser.add_argument("--no-camera", action="store_true", help="открыть приложение без запуска камеры")
+    capture = parser.add_mutually_exclusive_group()
+    capture.add_argument("--no-camera", dest="camera", action="store_false", help="открыть без камеры (по умолчанию)")
+    capture.add_argument("--camera", action="store_true",
+                         help="сразу включить камеру и MediaPipe Tasks с метриками Google")
+    parser.set_defaults(camera=False)
     parser.add_argument("--games", action="store_true", help="открыть страницу игр и тренировки")
     args = parser.parse_args(argv)
     app = QApplication(sys.argv[:1])
     app.setApplicationName("АААМоиГлаза")
     app.setOrganizationName("AAAMoiGlaza")
-    window = MainWindow(camera_enabled=not args.no_camera)
+    window = MainWindow(camera_enabled=args.camera)
     if args.games:
         window.navigate("training")
     window.show()

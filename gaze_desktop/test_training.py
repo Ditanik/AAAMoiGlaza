@@ -5,6 +5,8 @@ import unittest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
+from PyQt6.QtCore import Qt
+from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication
 
 from .models import Point, fit
@@ -186,6 +188,123 @@ class ExerciseTests(unittest.TestCase):
                 self.assertEqual(saved.xy, target)
                 self.assertEqual(saved.pose, "practice")
                 self.assertIsNotNone(saved.session)
+
+    def test_all_modes_render_finish_once_restart_and_release_timer(self):
+        for mode in GAMES:
+            with self.subTest(mode=mode):
+                game = self.game(mode)
+                game.show()
+                self.app.processEvents()
+                self.assertFalse(game.grab().isNull())
+                game.timer.start()
+                results, exits = [], []
+                game.finished.connect(results.append)
+                game.exit_requested.connect(lambda: exits.append(True))
+                self.frames(game, None, 18)
+                self.assertEqual(game.elapsed, 0)
+                self.frames(game, (.5, .45), 716)
+                self.assertFalse(game.grab().isNull())
+                self.assertEqual(len(results), 1)
+                self.assertGreater(results[0]["valid_seconds"], 0.)
+                self.assertEqual(results[0]["source"], "camera")
+                self.assertFalse(game.timer.isActive())
+                QTest.keyClick(game, Qt.Key.Key_R)
+                self.assertTrue(game.timer.isActive())
+                self.assertEqual((game.elapsed, game.score, game.misses), (0., 0, 0))
+                QTest.keyClick(game, Qt.Key.Key_Escape)
+                game.restart()
+                self.assertEqual(exits, [True])
+                self.assertFalse(game.timer.isActive())
+
+    def test_firefly_difficulty_changes_scoring_area_and_reports_fixation_metrics(self):
+        game = self.game("firefly")
+        normal_radius = game.target_radius
+        game.difficulty_box.setCurrentIndex(2)
+        self.assertLess(game.target_radius, normal_radius)
+        target = game.target
+        self.frames(game, (.03, .4), 8)
+        self.frames(game, target, 11)
+        self.assertEqual(game.score, 0)
+        self.frames(game, target, 4)
+        self.assertEqual(game.score, 1)
+        self.frames(game, (.03, .4), 715)
+        self.assertEqual(game.result["difficulty"], 3)
+        self.assertEqual(game.result["median_fixation_spread_px"], 0)
+        self.assertGreater(game.result["median_acquisition_ms"], 0)
+        self.assertEqual(game.result["success_rate"], .5)
+
+    def test_comet_delay_metric_recovers_known_lag_and_needs_following_signal(self):
+        game = self.game("comet")
+        for dt in (.04, .025):
+            with self.subTest(dt=dt):
+                game.restart()
+                self.frames(game, lambda: game.comet_at(max(0., game.elapsed + dt - .125)),
+                            round(36. / dt), step=dt)
+                self.assertLessEqual(abs(game.result["estimated_lag_ms"] - 125), 25)
+                self.assertGreater(game.result["turn_seconds"], 0.)
+                self.assertIsNotNone(game.result["mean_turn_error_px"])
+                self.assertGreater(game.result["motion_deviation_px_per_s"], 0.)
+        game.restart()
+        self.frames(game, (.5, .55), 712)
+        self.assertIsNone(game.result["estimated_lag_ms"])
+
+    def test_guess_can_cancel_with_backspace_and_dwell_is_configurable(self):
+        game = self.game("guess")
+        game.show()
+        self.app.processEvents()
+        game.dwell_box.setValue(800)
+        correct = game.guess_index
+        self.frames(game, game.guess_position(correct), 12)
+        self.assertEqual(game.score, 0)
+        self.assertGreater(game.hold, 0.)
+        QTest.keyClick(game, Qt.Key.Key_Backspace)
+        self.assertEqual(game.hold, 0.)
+        self.frames(game, game.guess_position(correct), 20)
+        self.assertEqual(game.score, 0)
+        self.frames(game, (.50, .85), 2)
+        self.frames(game, game.guess_position(correct), 18)
+        self.assertEqual(game.score, 1)
+        self.assertNotEqual(game.guess_index, correct)
+        self.frames(game, (.50, .85), 712)
+        self.assertEqual(game.result["accuracy"], 1.)
+        self.assertEqual(game.result["dwell_ms"], 800)
+        self.assertGreater(game.result["correct_choices_per_minute"], 0.)
+
+    def test_gaze_frames_from_before_resume_stale_and_future_frames_never_add_time(self):
+        game = self.game("firefly")
+        px = game.point(*game.target)
+        position = (px.x(), px.y())
+        self.frames(game, game.target, 5)
+        game.toggle_pause()
+        self.clock.now += 1.
+        game.toggle_pause()
+        elapsed = game.elapsed
+        for timestamp in (self.clock.now - .15, self.clock.now - .10, self.clock.now - .05):
+            game.observe(position, timestamp)
+        self.assertEqual(game.elapsed, elapsed)
+        self.assertIsNone(game.gaze)
+        self.clock.now += 1.
+        game.observe(position, self.clock.now - .50)
+        game.observe(position, self.clock.now + 1.)
+        self.assertIsNone(game.gaze)
+        self.frames(game, game.target, 11)
+        self.assertEqual(game.score, 1)
+
+    def test_switching_to_mouse_cancels_pending_label_and_restarts_round(self):
+        game = self.game("firefly")
+        self.frames(game, game.target, 11)
+        self.assertEqual(game.score, 1)
+        game.present_label_target()
+        game.confirm_label_target()
+        target = game.label_target
+        self.frames(game, None, 6, step=.08, features=features(target))
+        game.use_mouse = True
+        self.assertIsNone(game.label_target)
+        self.assertFalse(game.label_frames)
+        self.assertEqual(game.score, 0)
+        game.use_mouse = False
+        self.frames(game, None, 20, step=.08, features=features(target))
+        self.assertFalse(game.accepted_fixations)
 
 
 class AccuracyTests(unittest.TestCase):
