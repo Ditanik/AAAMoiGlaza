@@ -81,6 +81,19 @@ def _covers(points):
     return len({(point.xy[0] > .5, point.xy[1] > .5) for point in points})
 
 
+def stable_fixation_frames(rows, *, min_frames=_MIN_SAMPLES):
+    rows = np.asarray(rows, dtype=float)
+    if rows.ndim != 2 or len(rows) < min_frames or not np.isfinite(rows).all():
+        return None
+    limits = _STABILITY if rows.shape[1] == len(_STABILITY) else .035
+    center = np.median(rows, axis=0)
+    clean = rows[np.all(np.abs(rows - center) <= limits, axis=1)]
+    if len(clean) < max(min_frames, .78 * len(rows)):
+        return None
+    spread = np.ptp(np.percentile(clean, (15, 85), axis=0), axis=0)
+    return clean if np.all(spread <= limits) else None
+
+
 class Calibration:
     """Run training and held-out verification one visible target at a time."""
 
@@ -130,6 +143,8 @@ class Calibration:
         self._attempt = 0
         self._refinements = 0
         self._used_check_points: list[tuple[float, float]] = []
+        self._pending_retry = None
+        self._manual_retries = 0
         self._next_target()
         if _mode == "personalize" and _confirmed:
             self.training.extend(_confirmed)
@@ -142,6 +157,16 @@ class Calibration:
         route = _GAME_ROUTE if game == "comet" else _GRID
         run = cls(screen_size, algorithm, baseline, targets=route)
         run.game = game
+        return run
+
+    @classmethod
+    def from_training(cls, screen_size, algorithm, points):
+        points = tuple(points)
+        if len({point.xy for point in points}) < 6 or _covers(points) < 3:
+            raise ValueError("Для первого профиля нужны шесть подтверждённых целей в трёх областях экрана.")
+        run = cls(screen_size, algorithm, targets=())
+        run.training.extend(points)
+        run._candidate_ready()
         return run
 
     @classmethod
@@ -287,6 +312,36 @@ class Calibration:
         else:
             self._pause(now)
 
+    @property
+    def can_retry(self):
+        return self.status == "failed" and self._manual_retries < 2 and (
+            self._pending_retry is not None
+            or (
+                self.mode in {"full", "keyboard"}
+                and self.failure_reason in {"spatial_accuracy", "unstable"}
+                and bool(self.verification) and bool(self.report.get("errors_px"))
+            )
+        )
+
+    def retry(self, timestamp=None):
+        """Resume unfinished points, or add nearby labels and use all-new checks."""
+        if not self.can_retry:
+            return False
+        now = time.monotonic() if timestamp is None else timestamp
+        self.started_at = now - self.elapsed_seconds
+        self._last_timestamp = now
+        self._manual_retries += 1
+        self.status = "collecting"
+        self.failure_reason = ""
+        if self._pending_retry:
+            self.role, targets = self._pending_retry
+            self._phase_targets = deque(targets)
+            self._pending_retry = None
+            self._next_target()
+        else:
+            self._refine()
+        return self.status == "collecting"
+
     def _pause(self, now, duration=None):
         self._paused_at = now
         self._rest_until = now + duration if duration is not None else None
@@ -412,15 +467,12 @@ class Calibration:
         while len(self._window) > _MIN_SAMPLES and span - self._window[1][2] >= _STABLE_SECONDS:
             self._window.popleft()
             span -= self._window[0][2]
-        limits = _STABILITY if len(features) == len(_STABILITY) else .035
         rows = np.array([row for _, row, _ in self._window])
         self.progress = min(1., span / _STABLE_SECONDS, len(rows) / _MIN_SAMPLES)
         self.message = self._target_cue()[1]
         if span >= _STABLE_SECONDS and len(rows) >= _MIN_SAMPLES:
-            center = np.median(rows, axis=0)
-            clean = rows[np.all(np.abs(rows - center) <= limits, axis=1)]
-            spread = np.ptp(np.percentile(clean, (15, 85), axis=0), axis=0) if len(clean) else np.inf
-            if len(clean) >= max(_MIN_SAMPLES, .78 * len(rows)) and np.all(spread <= limits):
+            clean = stable_fixation_frames(rows)
+            if clean is not None:
                 self._capture(clean)
             else:
                 # Keep the moving window after a brief detector jump. A
@@ -679,6 +731,9 @@ class Calibration:
         self._next_target()
 
     def _finish(self, passed, message):
+        recoverable = self.failure_reason in {"no_frames", "low_fps", "face_gaps", "blink_gaps", "unstable_fixation"}
+        if not passed and self._target is not None and recoverable:
+            self._pending_retry = self.role, (self._target, *self._phase_targets)
         if self.game:
             self.report["game"] = self.game
         if not passed and self.failure_reason:
@@ -688,7 +743,7 @@ class Calibration:
         if self.keyboard_bounds is not None:
             self.report["keyboard_bounds"] = self.keyboard_bounds
             self.report["keyboard_key_size"] = self.keyboard_key_size
-        keys = ("count", "median_px", "p95_px", "hit_rate", "jitter_px")
+        keys = ("count", "mean_px", "median_px", "p90_px", "p95_px", "hit_rate", "jitter_px")
         if self.mode == "keyboard":
             keys += ("mean_box_radii", "p95_box_radii", "jitter_box_radii")
         self.report["checks"] = [

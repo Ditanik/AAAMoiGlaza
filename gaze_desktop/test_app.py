@@ -12,6 +12,9 @@ from PyQt6.QtWidgets import QApplication
 from .app import MainWindow, TargetSurface, fit_window_rect
 from .benchmark import CameraCheck, edit_distance, typing_metrics
 from .vision import Observation
+from .benchmark import PHRASES
+from .calibration import Calibration
+from .test_models import run
 
 
 class DesktopTests(unittest.TestCase):
@@ -110,7 +113,7 @@ class DesktopTests(unittest.TestCase):
             finally:
                 window.close()
 
-    def test_missing_eyes_exit_preflight_with_visible_reason(self):
+    def test_missing_eyes_keep_preflight_open_with_visible_reason(self):
         with tempfile.TemporaryDirectory() as directory:
             settings = QSettings(str(Path(directory) / "test.ini"), QSettings.Format.IniFormat)
             with patch("gaze_desktop.app.QSettings", return_value=settings):
@@ -121,8 +124,11 @@ class DesktopTests(unittest.TestCase):
                     window.start_calibration("comet")
                 with patch.object(window, "surface_has_focus", return_value=True):
                     window.poll_surface(16.1)
-                self.assertIsNone(window.surface)
-                self.assertIn("нет свежих кадров", window.calibration_result.text())
+                self.assertIsNotNone(window.surface)
+                self.assertIsNone(window.surface.target)
+                self.assertIn("нет свежих кадров", window.surface.camera_line)
+                self.assertIn("настройкам", window.surface.details)
+                self.assertIsNone(window.profile)
             finally:
                 window.close()
 
@@ -138,6 +144,33 @@ class DesktopTests(unittest.TestCase):
                     window.start_exercise("arkanoid")
                 self.assertTrue(window.exercise.use_mouse)
                 self.assertEqual(window.exercise.mode, "arkanoid")
+            finally:
+                window.close()
+
+    def test_research_trial_uses_selected_model_and_persists_only_metrics(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            settings = QSettings(str(path / "test.ini"), QSettings.Format.IniFormat)
+            with patch("gaze_desktop.app.QSettings", return_value=settings), \
+                    patch("gaze_desktop.app.QStandardPaths.writableLocation", return_value=directory):
+                window = MainWindow(camera_enabled=False)
+            try:
+                window.show()
+                window.profile = run(Calibration(window.size_px)).to_profile(window.camera_key, window.screen.name())
+                window.update_profile_controls()
+                window.algorithm.setCurrentIndex(window.algorithm.findData("linear"))
+                with patch.object(window, "camera_ready", return_value=True):
+                    window.research.trial_requested.emit("direct", PHRASES[0], 720)
+                self.assertEqual(window.practice_model.model.algorithm, "linear")
+                self.assertEqual(window.profile.model.algorithm, "ridge")
+                self.assertEqual(window.typing_trial["dwell_ms"], 720)
+                window.typing.accept_token("з")
+                window.finish_typing_trial()
+                self.assertEqual(window.last_typing["letter_action_hit_rate"], 0.)
+                self.assertEqual(window.history.records["typing"][-1]["input_sources"], ["manual"])
+                contents = (path / "measurements.json").read_text(encoding="utf-8")
+                self.assertNotIn("expected_text", contents)
+                self.assertNotIn('"з"', contents)
             finally:
                 window.close()
 

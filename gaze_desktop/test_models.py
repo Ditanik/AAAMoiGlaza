@@ -17,10 +17,10 @@ def features(xy, shift=0.):
     return np.array([h, v, h + .025, v - .019, 0., 0., 0., .52, .45, .27])
 
 
-def run(calibration, feature_fn=features, seed=84, fps=30):
+def run(calibration, feature_fn=features, seed=84, fps=30, start=10.):
     rng = np.random.default_rng(seed)
     for frame in range(6000):
-        now = 10. + frame / fps
+        now = start + frame / fps
         if calibration.paused:
             calibration.tick(now)
             continue
@@ -32,6 +32,25 @@ def run(calibration, feature_fn=features, seed=84, fps=30):
 
 
 class ModelTests(unittest.TestCase):
+    def test_explicit_retry_keeps_confirmed_anchors_after_camera_loss(self):
+        cal = Calibration(SCREEN)
+        now = 10.
+        while cal.completed < 3:
+            cal.consume(features(cal.target), .94, now)
+            now += 1. / 30.
+        next_target = cal.target
+        cal.tick(now + 9.)
+        self.assertEqual(cal.status, "failed")
+        self.assertEqual(cal.report["failure_reason"], "no_frames")
+        self.assertTrue(cal.can_retry)
+        self.assertTrue(cal.retry(now + 10.))
+        self.assertEqual(cal.target, next_target)
+        self.assertEqual(cal.completed, 3)
+        run(cal, start=now + 10.01)
+        self.assertEqual(cal.status, "passed")
+        self.assertEqual(len(cal.training), 12)
+        self.assertFalse({p.xy for p in cal.training} & {p.xy for p in cal.verification})
+
     def test_game_calibrations_use_nine_anchors_then_independent_checks(self):
         regular = run(Calibration(SCREEN))
         for game in ("firefly", "comet"):

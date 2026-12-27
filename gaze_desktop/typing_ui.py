@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+from pathlib import Path
 import re
 import time
 
@@ -15,6 +16,7 @@ from PyQt6.QtWidgets import (
 )
 
 from .external_input import ExternalInput, system_input
+from .local_dictionary import LocalDictionary, normalize_word
 
 
 ROWS = {
@@ -86,32 +88,52 @@ NEXT_WORDS = {
     },
 }
 WORD_END = re.compile(r"[^\W\d_]+$", re.UNICODE)
+WORD_START = re.compile(r"^[^\W\d_]+", re.UNICODE)
 WORDS = re.compile(r"[^\W\d_]+", re.UNICODE)
+TIGHT_PUNCTUATION = ".,!?;:»)"
 
 
 class Prediction:
-    def __init__(self) -> None:
+    def __init__(self, personal: LocalDictionary) -> None:
+        self.personal = personal
         self.vocabulary = {
             language: tuple(dict.fromkeys(words.split())) for language, words in COMMON_WORDS.items()
         }
 
-    def words(self, language: str, prefix: str, preceding: str) -> tuple[str, ...]:
+    def _ranked(self, language: str, prefix: str, preceding: str) -> tuple[str, ...]:
         contextual = NEXT_WORDS[language].get(preceding.casefold(), ())
+        personal = self.personal.suggestions(language) if prefix else ()
+        ranked = dict.fromkeys((*personal, *contextual, *self.vocabulary[language]))
         if not prefix:
-            ranked = dict.fromkeys((*contextual, *self.vocabulary[language]))
-            return tuple(word for word in ranked if word != preceding.casefold())[:3]
+            return tuple(word for word in ranked if word != preceding.casefold())
         folded = prefix.casefold()
-        candidates = dict.fromkeys((*contextual, *self.vocabulary[language]))
-        matches = [word for word in candidates if word.startswith(folded) and word != folded]
-        if prefix.isupper() and len(prefix) > 1:
-            return tuple(word.upper() for word in matches[:3])
-        if prefix[0].isupper():
-            return tuple(word.capitalize() for word in matches[:3])
-        return tuple(matches[:3])
+        return tuple(word for word in ranked if word.startswith(folded) and word != folded)
 
-    @staticmethod
-    def following_letters(suggestions: tuple[str, ...], prefix: str) -> set[str]:
-        return {word[len(prefix)].casefold() for word in suggestions[:2] if len(word) > len(prefix)}
+    def predict(self, language: str, prefix: str, preceding: str) -> tuple[tuple[str, ...], set[str]]:
+        ranked = self._ranked(language, prefix, preceding)
+        matches = ranked[:3]
+        letters: dict[str, float] = {}
+        length = len(prefix.casefold())
+        for index, word in enumerate(ranked[:24]):
+            letter = word[length]
+            letters[letter] = letters.get(letter, 0.0) + 1 / (index + 2)
+        likely = set(sorted(letters, key=letters.__getitem__, reverse=True)[:2])
+        if prefix.isupper() and len(prefix) > 1:
+            matches = tuple(word.upper() for word in matches)
+        elif prefix and prefix[0].isupper():
+            matches = tuple(word.capitalize() for word in matches)
+        return matches, likely
+
+@dataclass(frozen=True)
+class WordContext:
+    prefix: str
+    suffix: str
+    preceding: str
+    next_character: str
+
+    @property
+    def current(self) -> str:
+        return self.prefix + self.suffix
 
 
 @dataclass
@@ -137,10 +159,11 @@ class Key(QPushButton):
         self.progress = 0.0
         self.predicted = False
         self.blink_focus = False
+        self.suggestion: str | None = None
         self.setObjectName(kind)
         self.setProperty("compactText", len(label) > 1)
         self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        width_policy = QSizePolicy.Policy.Ignored if kind == "keyButton" else QSizePolicy.Policy.Expanding
+        width_policy = QSizePolicy.Policy.Ignored if kind in {"keyButton", "suggestionButton"} else QSizePolicy.Policy.Expanding
         self.setSizePolicy(width_policy, QSizePolicy.Policy.Expanding)
         self.setMinimumHeight(38)
         self.setAccessibleName(label)
@@ -152,6 +175,23 @@ class Key(QPushButton):
 
     def minimumSizeHint(self) -> QSize:
         return QSize(max(24, self.fontMetrics().horizontalAdvance(self.text()) + 14), 38)
+
+    def set_suggestion(self, word: str) -> None:
+        self.suggestion = word
+        self.setAccessibleName(word or "Нет подсказки")
+        self.setToolTip(word)
+        self.setEnabled(bool(word))
+        self._fit_suggestion()
+
+    def _fit_suggestion(self) -> None:
+        label = self.fontMetrics().elidedText(self.suggestion, Qt.TextElideMode.ElideRight, max(0, self.width() - 24))
+        if label != self.text():
+            self.setText(label)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if self.suggestion is not None:
+            self._fit_suggestion()
 
     def mark_predicted(self, enabled: bool) -> None:
         if self.predicted != enabled:
@@ -176,7 +216,7 @@ class Key(QPushButton):
         painter.setPen(Qt.PenStyle.NoPen)
         if self.predicted:
             painter.setBrush(accent)
-            painter.drawEllipse(self.width() - 13, 7, 5, 5)
+            painter.drawEllipse(self.width() - 14, 7, 7, 7)
         if self.progress > 0:
             painter.setBrush(accent)
             width = max(3, round((self.width() - 12) * self.progress))
@@ -197,7 +237,7 @@ class TypingView(QWidget):
     GESTURE_MAX_DURATION = 0.90
     GESTURE_MAX_GAP = 0.30
 
-    def __init__(self, parent=None) -> None:
+    def __init__(self, parent=None, *, dictionary_path: Path | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("typingPanel")
         self.method = "direct"
@@ -208,9 +248,12 @@ class TypingView(QWidget):
         self.paused = False
         self.dwell = 0.70
         self.stats = TypingStats()
-        self.prediction = Prediction()
+        self.dictionary = LocalDictionary(dictionary_path)
+        self.prediction = Prediction(self.dictionary)
+        self.auto_space_position: int | None = None
         self.marked_letters: set[str] = set()
         self.keyboard: list[Key] = []
+        self.letter_rows: list[QHBoxLayout] = []
         self.controls: list[Key] = []
         self.suggestions: tuple[str, ...] = ()
         self.progress_button: Key | None = None
@@ -229,6 +272,7 @@ class TypingView(QWidget):
         self.gesture_reacquired: float | None = None
         self.gesture_key: Key | None = None
         self.gesture_hint = ""
+        self.camera_missing = False
         self.external = ExternalInput(system_input(), self)
         self._build()
 
@@ -254,10 +298,32 @@ class TypingView(QWidget):
         toolbar.addStretch()
         self.pause_button = self._key("pause", "Пауза", "typingControl")
         self.copy_button = self._key("copy", "Копировать", "typingControl")
-        for button in (self.pause_button, self.copy_button):
+        self.dictionary_button = self._key("dictionary", "Словарь", "typingControl")
+        self.dictionary_button.setVisible(self.dictionary.path is not None)
+        for button in (self.pause_button, self.copy_button, self.dictionary_button):
             toolbar.addWidget(button)
             self.controls.append(button)
         layout.addLayout(toolbar)
+
+        self.dictionary_panel = QWidget()
+        dictionary_layout = QVBoxLayout(self.dictionary_panel)
+        dictionary_layout.setContentsMargins(0, 0, 0, 0)
+        dictionary_layout.setSpacing(3)
+        dictionary_row = QHBoxLayout()
+        self.dictionary_toggle = self._key("dictionary:toggle", "Включить", "typingControl")
+        self.dictionary_add = self._key("dictionary:add", "Добавить слово", "typingControl")
+        self.dictionary_clear = self._key("dictionary:clear", "Очистить словарь", "typingControl")
+        for button in (self.dictionary_toggle, self.dictionary_add, self.dictionary_clear):
+            dictionary_row.addWidget(button)
+            self.controls.append(button)
+        dictionary_row.addStretch()
+        dictionary_layout.addLayout(dictionary_row)
+        self.dictionary_info = QLabel()
+        self.dictionary_info.setTextFormat(Qt.TextFormat.PlainText)
+        self.dictionary_info.setWordWrap(True)
+        dictionary_layout.addWidget(self.dictionary_info)
+        self.dictionary_panel.hide()
+        layout.addWidget(self.dictionary_panel)
 
         self.text_edit = QPlainTextEdit()
         self.text_edit.setObjectName("typingDraft")
@@ -350,6 +416,14 @@ class TypingView(QWidget):
         self.external.stop("Ввод на паузе. Отправка в другое окно отключена.")
         self.reset_gaze()
 
+    def camera_lost(self) -> None:
+        """Cancel pending input after a stopped camera stream."""
+        self.reset_gaze()
+        if not self.camera_missing:
+            self.camera_missing = True
+            if not self.external.phase:
+                self._method_status()
+
     def hideEvent(self, event) -> None:
         self.reset_gaze()
         if self.external.target or self.external.phase:
@@ -371,6 +445,8 @@ class TypingView(QWidget):
     def _method_status(self) -> None:
         if self.paused:
             self.status.setText("Ввод на паузе")
+        elif self.camera_missing:
+            self.status.setText("Ввод взглядом ждёт камеру.")
         elif self.method == "gesture":
             self.status.setText("Посмотри на букву. Когда появится рамка, медленно моргни и снова посмотри на неё.")
         elif self.method == "grouped":
@@ -390,10 +466,16 @@ class TypingView(QWidget):
         self.keyboard.append(key)
 
     def _fill_letter_row(self, row: int, letters: str) -> None:
-        for index, character in enumerate(letters):
-            left = round(12 * index / len(letters))
-            right = round(12 * (index + 1) / len(letters))
-            self._place(row, left, right - left, f"char:{character}", character)
+        if not letters:
+            return
+        layout = QHBoxLayout()
+        layout.setSpacing(self.grid.spacing())
+        self.grid.addLayout(layout, row, 0, 1, 12)
+        self.letter_rows.append(layout)
+        for character in letters:
+            key = self._key(f"char:{character}", character)
+            layout.addWidget(key, 1)
+            self.keyboard.append(key)
 
     def _rebuild_keys(self) -> None:
         self.reset_gaze()
@@ -402,6 +484,10 @@ class TypingView(QWidget):
             key.hide()
             key.deleteLater()
         self.keyboard.clear()
+        for row in self.letter_rows:
+            self.grid.removeItem(row)
+            row.deleteLater()
+        self.letter_rows.clear()
         if self.symbols or self.method != "grouped":
             for row, letters in enumerate(SYMBOL_ROWS if self.symbols else ROWS[self.language]):
                 self._fill_letter_row(row, letters.upper() if self.upper else letters)
@@ -429,35 +515,89 @@ class TypingView(QWidget):
         self.keyboard[-1].setToolTip("Очистить черновик. Действие можно отменить.")
         self._update_suggestions()
 
-    def _context(self) -> tuple[str, str]:
-        cursor = self.text_edit.textCursor()
-        if cursor.hasSelection():
-            cursor.setPosition(cursor.selectionStart())
-        count = min(80, cursor.positionInBlock())
+    def _context(self) -> WordContext:
+        current = self.text_edit.textCursor()
+        before = QTextCursor(current)
+        before.setPosition(current.selectionStart())
+        count = min(80, before.positionInBlock())
         if count:
-            cursor.movePosition(QTextCursor.MoveOperation.Left, QTextCursor.MoveMode.KeepAnchor, count)
-        context = cursor.selectedText()
+            before.setPosition(before.position() - count, QTextCursor.MoveMode.KeepAnchor)
+        context = before.selectedText()
         match = WORD_END.search(context)
         prefix = match.group() if match else ""
-        before = context[:match.start()] if match else context
-        preceding = WORDS.findall(before)
-        return prefix, preceding[-1] if preceding else ""
+        preceding = WORDS.findall(context[:match.start()] if match else context)
+
+        after = QTextCursor(current)
+        after.setPosition(current.selectionEnd())
+        count = min(80, after.block().length() - 1 - after.positionInBlock())
+        if count:
+            after.setPosition(after.position() + count, QTextCursor.MoveMode.KeepAnchor)
+        right_text = after.selectedText()
+        suffix = WORD_START.search(right_text) if not current.hasSelection() else None
+        remaining = right_text[suffix.end():] if suffix else right_text
+        return WordContext(prefix, suffix.group() if suffix else "", preceding[-1] if preceding else "", remaining[:1])
 
     def _update_suggestions(self) -> None:
-        prefix, preceding = self._context()
-        self.suggestions = self.prediction.words(self.language, prefix, preceding)
-        self.marked_letters = self.prediction.following_letters(self.suggestions, prefix)
+        context = self._context()
+        self.suggestions, self.marked_letters = self.prediction.predict(self.language, context.prefix, context.preceding)
         for index, button in enumerate(self.suggestion_buttons):
             word = self.suggestions[index] if index < len(self.suggestions) else ""
-            button.setText(word)
-            button.setAccessibleName(word or "Нет подсказки")
-            button.setEnabled(bool(word))
+            button.set_suggestion(word)
         for key in self.keyboard:
-            key.mark_predicted(key.token.startswith("char:") and key.token[5:].casefold() in self.marked_letters)
+            letters = key.token[5:] if key.token.startswith("char:") else key.token[6:] if key.token.startswith("group:") else ""
+            key.mark_predicted(bool(self.marked_letters.intersection(letters.casefold())))
+
+    def _dictionary_word(self) -> str:
+        cursor = self.text_edit.textCursor()
+        context = self._context()
+        value = cursor.selectedText() if cursor.hasSelection() else context.current or context.preceding
+        return normalize_word(self.language, value)
+
+    def _update_dictionary(self, message: str = "") -> None:
+        if self.dictionary_panel.isHidden():
+            return
+        enabled = self.dictionary.enabled
+        self.dictionary_toggle.setText("Выключить" if enabled else "Включить")
+        self.dictionary_toggle.setAccessibleName("Выключить личный словарь" if enabled else "Включить личный словарь")
+        word = self._dictionary_word() if enabled else ""
+        self.dictionary_add.setEnabled(bool(word))
+        self.dictionary_add.setToolTip(f"Запомнить «{word}»" if word else "Выбери слово в черновике")
+        self.dictionary_add.setAccessibleName(f"Добавить «{word}» в словарь" if word else "Добавить слово")
+        self.dictionary_clear.setEnabled(self.dictionary.count > 0)
+        basic = f"Слов в словаре: {self.dictionary.count}. Слова сохраняются по кнопке «Добавить слово»."
+        self.dictionary_info.setText(message or basic)
+
+    def _dictionary_action(self, token: str) -> None:
+        if self.dictionary.path is None:
+            return
+        self.reset_gaze()
+        if token == "dictionary":
+            self.dictionary_panel.setVisible(self.dictionary_panel.isHidden())
+            self._update_dictionary()
+            return
+        if self.dictionary_panel.isHidden():
+            return
+        try:
+            if token == "dictionary:toggle":
+                self.dictionary.set_enabled(not self.dictionary.enabled)
+            elif token == "dictionary:add":
+                self.dictionary.add(self.language, self._dictionary_word())
+            elif token == "dictionary:clear":
+                self.dictionary.clear()
+        except ValueError as error:
+            self._update_dictionary(str(error))
+            return
+        except OSError:
+            self._update_dictionary("Не удалось обновить локальный словарь.")
+            return
+        self._update_suggestions()
+        self._update_dictionary()
 
     def _draft_changed(self) -> None:
         self.reset_gaze()
+        self.auto_space_position = None
         self._update_suggestions()
+        self._update_dictionary()
         self.copy_button.setEnabled(not self.text_edit.document().isEmpty())
         self._external_state()
 
@@ -470,6 +610,9 @@ class TypingView(QWidget):
             return
         if token.startswith("method:") and not self.external.phase:
             self.set_method(token.removeprefix("method:"))
+            return
+        if (token == "dictionary" or token.startswith("dictionary:")) and not self.external.phase:
+            self._dictionary_action(token)
             return
         if self.paused or self.external.phase:
             return
@@ -489,6 +632,7 @@ class TypingView(QWidget):
                 self.symbols = not self.symbols
             self.group = None
             self._rebuild_keys()
+            self._update_dictionary()
         elif token == "copy":
             if not self.text_edit.document().isEmpty():
                 QGuiApplication.clipboard().setText(self.text_edit.toPlainText())
@@ -503,9 +647,16 @@ class TypingView(QWidget):
     def _edit(self, token: str, source: str) -> None:
         cursor = self.text_edit.textCursor()
         value = ""
+        suggestion_space = False
         correction = token in {"backspace", "undo", "clear"}
         if token.startswith("char:") and len(token) == 6:
             value = token[5:]
+            if not cursor.hasSelection() and cursor.position() == self.auto_space_position:
+                if value == " ":
+                    self.auto_space_position = None
+                    return
+                if value in TIGHT_PUNCTUATION:
+                    cursor.movePosition(QTextCursor.MoveOperation.Left, QTextCursor.MoveMode.KeepAnchor)
         elif token == "enter":
             value = "\n"
         elif token.startswith("word:"):
@@ -514,8 +665,13 @@ class TypingView(QWidget):
             index = int(token[5:])
             if index >= len(self.suggestions):
                 return
-            prefix, _preceding = self._context()
-            value = self.suggestions[index][len(prefix):] + " "
+            context = self._context()
+            following = context.suffix[:1] if context.suffix and not context.prefix else context.next_character
+            suggestion_space = not following or (not following.isspace() and following not in TIGHT_PUNCTUATION)
+            value = self.suggestions[index][len(context.prefix):] + (" " if suggestion_space else "")
+            if context.suffix and context.prefix:
+                units = len(context.suffix.encode("utf-16-le")) // 2
+                cursor.setPosition(cursor.position() + units, QTextCursor.MoveMode.KeepAnchor)
         elif not correction:
             return
         document = self.text_edit.document()
@@ -533,6 +689,7 @@ class TypingView(QWidget):
                 cursor.insertText(value)
             cursor.endEditBlock()
             self.text_edit.setTextCursor(cursor)
+            self.auto_space_position = cursor.position() if suggestion_space else None
         if document.revision() == revision:
             return
         self.stats.record(correction)
@@ -574,7 +731,7 @@ class TypingView(QWidget):
             self.gesture_key = key
             if key is not None:
                 key.set_blink_focus(True)
-        hint = f"«{key.text()}» · {instruction}" if key is not None else ""
+        hint = f"«{key.suggestion or key.text()}» · {instruction}" if key is not None else ""
         if hint == self.gesture_hint:
             return
         previous, self.gesture_hint = self.gesture_hint, hint
@@ -744,6 +901,10 @@ class TypingView(QWidget):
         if (screen_position is not None and math.isfinite(confidence) and confidence >= self.MIN_CONFIDENCE
                 and all(math.isfinite(value) for value in screen_position)):
             point = QPoint(*(round(value) for value in screen_position))
+        if point is not None and self.camera_missing:
+            self.camera_missing = False
+            if not self.external.phase:
+                self._method_status()
         if self.blink_started is not None:
             reliable_open = point is not None or (
                 frame_quality is not None and math.isfinite(frame_quality) and frame_quality >= self.GESTURE_MIN_QUALITY
@@ -791,12 +952,10 @@ class TypingView(QWidget):
         self.gesture_last_valid = None
         self._show_gesture(None)
         duration = self.dwell
-        if target.token in {"pin", "send", "clear"}:
+        if target.token in {"pin", "send", "clear", "dictionary:toggle", "dictionary:add", "dictionary:clear"}:
             duration = max(duration, 1.65)
         elif target.token == "pause" and self.paused:
             duration = max(duration, 1.0)
-        elif target.predicted and confidence >= 0.82:
-            duration *= 0.92
         self._show_progress(target, min(1.0, self.held / duration))
         if self.held >= duration:
             self._activate(target)

@@ -1,5 +1,8 @@
 import argparse
 import json
+import os
+from pathlib import Path
+import tempfile
 import time
 from collections import Counter, defaultdict, deque
 
@@ -13,6 +16,49 @@ PHRASES = (
     "За окном медленно падает снег",
     "В среду мы встретимся у метро",
 )
+
+
+class MeasurementHistory:
+    """Keep local aggregate measurements across sessions, without drafts or camera samples."""
+
+    fields = {
+        "typing": {"session", "profile_revision", "cohort", "phrase", "method", "dwell_ms", "model_label", "algorithm",
+                   "seconds", "wpm_5_chars", "cer", "corrections", "input_sources", "letter_attempts",
+                   "letter_action_hit_rate", "camera_fps", "fps_range", "created"},
+        "accuracy": {"session", "measurement_session", "profile_revision", "method", "algorithm", "coverage", "normal", "head_shift",
+                   "moving", "created", "camera_fps", "expected_per_pose"},
+    }
+
+    def __init__(self, path):
+        self.path = Path(path)
+        try:
+            saved = json.loads(self.path.read_text(encoding="utf-8"))
+            self.records = {
+                kind: [self._filtered(kind, record) for record in saved.get(kind, [])[-40:] if isinstance(record, dict)]
+                for kind in self.fields
+            }
+        except (OSError, ValueError, TypeError, AttributeError):
+            self.records = {kind: [] for kind in self.fields}
+
+    def _filtered(self, kind, report):
+        data = {field: report[field] for field in self.fields[kind] if field in report}
+        if kind == "typing" and data.get("phrase", "").casefold() not in {phrase.casefold() for phrase in PHRASES}:
+            data.pop("phrase", None)
+        return data
+
+    def add(self, kind, report):
+        entries = [*self.records[kind], self._filtered(kind, report)][-40:]
+        self.records[kind] = entries
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.path.parent, delete=False) as file:
+                temporary = Path(file.name)
+                json.dump(self.records, file, ensure_ascii=False, allow_nan=False)
+            os.replace(temporary, self.path)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
 
 
 def edit_distance(reference, entered):

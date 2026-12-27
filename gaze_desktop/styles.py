@@ -42,6 +42,15 @@ def stylesheet(dark=False, large=False):
             border-radius: 9px; padding: 8px; selection-background-color: {soft}; selection-color: {text}; }}
         QPushButton[gazeState="hover"], QPushButton[gazeHover="true"], QPushButton[gaze="true"] {{
             background: {soft}; border-color: {accent}; }}
+        QTabWidget#researchTabs::pane {{ border: 0; background: transparent; }}
+        QTabBar#researchTabBar::tab {{ background: {side}; color: {text}; border: 1px solid {line};
+            border-top-left-radius: 8px; border-top-right-radius: 8px; padding: 6px 10px; margin-right: 3px; }}
+        QTabBar#researchTabBar::tab:selected {{ background: {soft}; color: {accent}; border-color: {line}; }}
+        QTabBar#researchTabBar::tab:hover {{ background: {hover}; color: {accent}; }}
+        QTableWidget#researchTable {{ background: {surface}; color: {text}; alternate-background-color: {bg};
+            border: 1px solid {line}; border-radius: 9px; }}
+        QTableWidget#researchTable QHeaderView::section {{ background: {side}; color: {text}; border: 0;
+            border-bottom: 1px solid {line}; padding: 6px; }}
         QProgressBar {{ background: {side}; border: 0; border-radius: 4px; max-height: 7px; }}
         QProgressBar::chunk {{ background: {accent}; border-radius: 4px; }}
         QSplitter::handle {{ background: {line}; }}

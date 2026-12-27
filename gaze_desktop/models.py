@@ -243,6 +243,7 @@ def evaluate(model: GazeModel, points, screen_size=(1920, 1080), *, hit_box=(.04
         "count": len(points),
         "mean_px": float(errors.mean()),
         "median_px": float(np.median(errors)),
+        "p90_px": float(np.percentile(errors, 90)),
         "p95_px": float(np.percentile(errors, 95)),
         "hit_rate": float(np.mean(box_error <= 1.)),
         "mean_box_radii": float(box_error.mean()),

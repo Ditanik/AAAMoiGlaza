@@ -2,6 +2,8 @@
 
 import math
 import os
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -10,6 +12,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt6.QtWidgets import QApplication
 
 from .external_input import ExternalInput, Window
+from .local_dictionary import LocalDictionary
+from .styles import stylesheet
 from .typing_ui import TypingView
 
 
@@ -175,6 +179,111 @@ class TypingTests(unittest.TestCase):
         self.view.observe(target, 0.92, 2.0, frame_quality=0.92)
         self.assertEqual(self.view.text_edit.toPlainText(), "")
 
+    def test_completion_replaces_current_word_and_keeps_following_punctuation(self):
+        self.view.text_edit.setPlainText("😀 Прᴀ, друг")
+        cursor = self.view.text_edit.textCursor()
+        cursor.setPosition(5)
+        self.view.text_edit.setTextCursor(cursor)
+        self.assertIn("Привет", self.view.suggestions)
+        self.assertIn("и", self.view.marked_letters)
+        self.view.accept_token(f"word:{self.view.suggestions.index('Привет')}")
+        self.assertEqual(self.view.text_edit.toPlainText(), "😀 Привет, друг")
+        self.view.accept_token("undo")
+        self.assertEqual(self.view.text_edit.toPlainText(), "😀 Прᴀ, друг")
+        self.view.text_edit.clear()
+        self.view.accept_token("п")
+        self.view.accept_token("р")
+        self.view.accept_token("word:0")
+        self.view.accept_token(",")
+        self.assertEqual(self.view.text_edit.toPlainText(), "привет,")
+        self.view.accept_token("undo")
+        self.assertEqual(self.view.text_edit.toPlainText(), "привет ")
+        self.view.text_edit.setPlainText("друг")
+        self.view.accept_token("word:0")
+        self.assertEqual(self.view.text_edit.toPlainText(), "привет друг")
+
+    def test_word_change_and_camera_loss_cancel_blink_confirmation(self):
+        self.view.set_method("gesture")
+        self.view.text_edit.setPlainText("пр")
+        self.view.text_edit.moveCursor(self.view.text_edit.textCursor().MoveOperation.End)
+        self.application.processEvents()
+        center = self.view._rect(self.view.suggestion_buttons[0]).center()
+        point = center.x(), center.y()
+        for start, change_word in ((1.0, True), (5.0, False)):
+            self.fixate(point, start)
+            for offset in range(7):
+                self.view.observe(None, 0.94, start + 0.60 + offset * 0.05, blink=True, frame_quality=0.94)
+            if change_word:
+                self.view.text_edit.setPlainText("сп")
+                self.view.text_edit.moveCursor(self.view.text_edit.textCursor().MoveOperation.End)
+            else:
+                self.view.camera_lost()
+                self.assertIn("камеру", self.view.status.text())
+            self.view.observe(point, 0.93, start + 0.95)
+            self.view.observe(point, 0.93, start + 1.05)
+            self.assertEqual(self.view.text_edit.toPlainText(), "сп")
+            self.assertFalse(self.view.camera_missing)
+
+    def test_layout_has_equal_key_widths_and_preserves_languages_in_large_theme(self):
+        self.view.setStyleSheet(stylesheet(dark=True, large=True))
+        self.view.resize(665, 500)
+        for language, first_row in (("ru", "йцукенгшщзхъ"), ("en", "qwertyuiop")):
+            if self.view.language != language:
+                self.view.accept_token("language")
+            self.application.processEvents()
+            keys = self.view.keyboard[:len(first_row)]
+            self.assertEqual("".join(key.text() for key in keys), first_row)
+            widths = [key.width() for key in keys]
+            self.assertLessEqual(max(widths) - min(widths), 1)
+            self.assertGreater(min(widths), 35)
+        self.view.accept_token("case")
+        self.assertEqual(self.view.keyboard[0].text(), "Q")
+        self.view.accept_token("symbols")
+        self.assertEqual(self.view.keyboard[0].text(), "1")
+
+    def test_personal_dictionary_ui_is_explicit_local_and_clearable(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "words.json"
+            view = TypingView(dictionary_path=path)
+            view.show()
+            view.text_edit.setPlainText("тетратест черновик")
+            view.text_edit.moveCursor(view.text_edit.textCursor().MoveOperation.End)
+            self.assertFalse(path.exists())
+            view.accept_token("dictionary")
+            self.assertFalse(view.dictionary_add.isEnabled())
+            view.accept_token("dictionary:toggle")
+            self.assertTrue(path.exists())
+            self.assertEqual(LocalDictionary(path).count, 0)
+            cursor = view.text_edit.textCursor()
+            cursor.setPosition(4)
+            view.text_edit.setTextCursor(cursor)
+            view.accept_token("dictionary:add")
+            persisted = path.read_text(encoding="utf-8")
+            self.assertIn("тетратест", persisted)
+            self.assertNotIn("черновик", persisted)
+            self.assertEqual(view.suggestions[0], "тетратест")
+            view.accept_token("dictionary:toggle")
+            self.assertNotIn("тетратест", view.suggestions)
+            self.assertFalse(LocalDictionary(path).enabled)
+            view.accept_token("dictionary:clear")
+            self.assertEqual(LocalDictionary(path).count, 0)
+            self.assertNotIn("тетратест", path.read_text(encoding="utf-8"))
+            view.close()
+
+    def test_dictionary_edits_from_two_instances_preserve_explicit_words(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "words.json"
+            first = LocalDictionary(path)
+            first.set_enabled(True)
+            second = LocalDictionary(path)
+            first.add("en", "Grace")
+            second.add("ru", "Ёжик")
+            self.assertEqual(LocalDictionary(path).suggestions("en"), ("grace",))
+            self.assertEqual(LocalDictionary(path).suggestions("ru"), ("ёжик",))
+            first.set_enabled(False)
+            with self.assertRaises(ValueError):
+                second.add("en", "word")
+            self.assertEqual(LocalDictionary(path).count, 2)
 
 class _Backend:
     def __init__(self):
