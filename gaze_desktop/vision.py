@@ -9,7 +9,7 @@ import logging
 import math
 from pathlib import Path
 import sys
-from threading import Condition, Event, Thread
+from threading import Condition, Event, Lock, Thread
 import time
 
 import cv2
@@ -34,6 +34,8 @@ _EYES = (
     (362, 263, 473, ((386, 374), (385, 373), (384, 380)), "eyeBlinkLeft"),
 )
 _LOG = logging.getLogger(__name__)
+_CAPTURE_TIMEOUT = 2.0
+_CAPTURE_START_TIMEOUT = 15.0
 
 
 @dataclass(frozen=True)
@@ -78,11 +80,17 @@ def _eye(points, corners, iris_index, lids):
 
 
 def _head_angles(matrix) -> tuple[float, float, float]:
-    rotation = np.asarray(matrix)[:3, :3]
+    matrix = np.asarray(matrix)
+    if matrix.shape != (4, 4):
+        raise ValueError("Invalid face transformation")
+    rotation = matrix[:3, :3]
     sizes = np.linalg.norm(rotation, axis=0)
     if not np.isfinite(rotation).all() or np.any(sizes < 1e-6):
         raise ValueError("Invalid face transformation")
     rotation = rotation / sizes
+    if (np.max(np.abs(rotation.T @ rotation - np.eye(3))) > .05
+            or np.linalg.det(rotation) <= 0):
+        raise ValueError("Invalid face rotation")
     return (
         math.asin(max(-1.0, min(1.0, -float(rotation[2, 0])))),
         math.atan2(rotation[2, 1], rotation[2, 2]),
@@ -109,6 +117,25 @@ def _face_light(gray, points) -> float:
     return min(lit, exposed, contrast)
 
 
+def _eye_visibility(gray, points, eye, width) -> float:
+    a, b, iris, lids, _ = eye
+    boundary = points[[a, b, *range(iris, iris + 5), *(i for pair in lids for i in pair)]]
+    height, frame_width = gray.shape
+    low, high = boundary.min(axis=0), boundary.max(axis=0)
+    if np.any(low < 2) or np.any(high >= (frame_width - 2, height - 2)):
+        return 0.0
+    pad = max(1, round(width * .08))
+    x0, y0 = np.maximum(0, low.astype(int) - pad)
+    x1, y1 = np.minimum((frame_width, height), np.ceil(high).astype(int) + pad + 1)
+    region = gray[y0:y1, x0:x1]
+    brightness = float(region.mean())
+    return min(
+        _ramp(brightness, 12, 38),
+        _ramp(253 - brightness, 4, 22),
+        _ramp(float(region.std()), 2, 8),
+    )
+
+
 class VisionPipeline:
     """Processes raw BGR frames with a single local Face Landmarker."""
 
@@ -129,6 +156,7 @@ class VisionPipeline:
             output_facial_transformation_matrixes=True,
         ))
         self._last_ms = -1
+        self._last_timestamp = -math.inf
         self._open_aperture = [0.24, 0.24]
         self._frames = deque(maxlen=50)
 
@@ -180,9 +208,17 @@ class VisionPipeline:
             _ramp(math.radians(52) - abs(yaw), 0, math.radians(28)),
             _ramp(math.radians(52) - abs(pitch), 0, math.radians(26)),
         )
-        eye_points = points[[33, 133, 362, 263]]
-        in_frame = bool(np.all(eye_points >= 2) and np.all(eye_points < (width - 2, height - 2)))
-        quality = min(light, size, pose) if in_frame else 0.0
+        visibility = min(_eye_visibility(gray, points, eye, sample[3])
+                         for eye, sample in zip(_EYES, (left, right)))
+        quality = min(light, size, pose, visibility)
+        if quality < 0.60:
+            if quality == visibility:
+                return None, quality, (False, False), "Оба глаза должны быть хорошо видны"
+            if quality == light:
+                return None, quality, (False, False), "Поправь свет перед лицом"
+            if quality == size:
+                return None, quality, (False, False), "Подвинься ближе к камере"
+            return None, quality, (False, False), "Поверни лицо к камере"
         scores = {
             entry.category_name: entry.score for entry in result.face_blendshapes[0]
         } if result.face_blendshapes else {}
@@ -190,14 +226,6 @@ class VisionPipeline:
             self._eye_is_closed(0, left[2], scores.get(_EYES[0][4], 0.0), quality),
             self._eye_is_closed(1, right[2], scores.get(_EYES[1][4], 0.0), quality),
         )
-        if not in_frame:
-            return None, quality, closed, "Расположи оба глаза в кадре"
-        if quality < 0.60:
-            if quality == light:
-                return None, quality, closed, "Поправь свет перед лицом"
-            if quality == size:
-                return None, quality, closed, "Подвинься ближе к камере"
-            return None, quality, closed, "Поверни лицо к камере"
         if any(closed):
             return None, quality, closed, "Глаза закрыты" if all(closed) else "Открой оба глаза"
         if any(not -0.05 <= v <= 1.05 for v in (left[0], left[1], right[0], right[1])):
@@ -210,13 +238,20 @@ class VisionPipeline:
     def process(self, bgr: np.ndarray, timestamp: float | None = None, preview=True) -> Observation:
         start = time.monotonic()
         timestamp = start if timestamp is None else timestamp
+        if not math.isfinite(timestamp) or timestamp < 0 or timestamp <= self._last_timestamp:
+            last_timestamp = self._last_timestamp if math.isfinite(self._last_timestamp) else start
+            return Observation(last_timestamp, None, 0.0, False, "Кадр пришёл не по порядку")
+        self._last_timestamp = timestamp
+        if (bgr.ndim != 3 or bgr.shape[2] != 3 or bgr.size == 0
+                or bgr.dtype != np.uint8):
+            return Observation(timestamp, None, 0.0, False, "Камера передала некорректный кадр")
         timestamp_ms = max(self._last_ms + 1, int(timestamp * 1000))
         self._last_ms = timestamp_ms
 
         height, width = bgr.shape[:2]
         if max(width, height) > 640:
             ratio = 640 / max(width, height)
-            bgr = cv2.resize(bgr, (round(width * ratio), round(height * ratio)),
+            bgr = cv2.resize(bgr, (max(1, round(width * ratio)), max(1, round(height * ratio))),
                              interpolation=cv2.INTER_AREA)
         rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
         gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
@@ -225,7 +260,7 @@ class VisionPipeline:
         thumbnail = None
         if preview:
             ratio = min(320 / rgb.shape[1], 240 / rgb.shape[0], 1)
-            scaled = cv2.resize(rgb, (round(rgb.shape[1] * ratio), round(rgb.shape[0] * ratio)),
+            scaled = cv2.resize(rgb, (max(1, round(rgb.shape[1] * ratio)), max(1, round(rgb.shape[0] * ratio))),
                                 interpolation=cv2.INTER_AREA)
             scaled = cv2.flip(scaled, 1)
             thumbnail = QImage(scaled.data, scaled.shape[1], scaled.shape[0],
@@ -237,13 +272,15 @@ class VisionPipeline:
         return Observation(
             timestamp=timestamp, features=features, quality=quality, closed=all(closed),
             message=message, frame=thumbnail, processing_ms=(finished - start) * 1000,
-            fps=fps, eye_closed=closed, latency_ms=(finished - timestamp) * 1000,
+            fps=fps, eye_closed=closed, latency_ms=max(0.0, finished - timestamp) * 1000,
             capture_size=(width, height),
         )
 
 
 class Camera(QThread):
     """Camera reader and analysis worker sharing a one-frame mailbox."""
+
+    _device_locks = {}
 
     def __init__(self, index: int, parent=None, *, stable_fps=False):
         super().__init__(parent)
@@ -255,16 +292,24 @@ class Camera(QThread):
         self.fps_control_status = ""
         self.fps_control_mode = "off"
         self._driver_settings_requested = Event()
+        self._reader_stop = Event()
         self._observation: Observation | None = None
         self._changed = Condition()
         self._pending: tuple[float, np.ndarray, float | None] | None = None
         self._capture_error: str | None = None
+        self._last_capture: float | None = None
+        self._driver_settings_open = False
 
     def snapshot(self) -> Observation | None:
-        return None if self.isInterruptionRequested() else self._observation
+        observation = self._observation
+        if (self.isInterruptionRequested() or self._capture_error
+                or observation is None or time.monotonic() - observation.timestamp >= .35):
+            return None
+        return observation
 
     def stop(self):
         self.requestInterruption()
+        self._reader_stop.set()
         with self._changed:
             self._changed.notify_all()
 
@@ -275,7 +320,13 @@ class Camera(QThread):
     def _mode(self, name, message):
         self.fps_control_mode, self.fps_control_status = name, message
 
-    def _capture(self):
+    def _capture(self, stopping):
+        lock = self._device_locks.setdefault(self.index, Lock())
+        if not lock.acquire(blocking=False):
+            with self._changed:
+                self._capture_error = "Камера ещё занята предыдущим запуском. Попробуй переподключить её."
+                self._changed.notify_all()
+            return
         cap = None
         failure = None
         scope = ExitStack()
@@ -297,6 +348,8 @@ class Camera(QThread):
             backend = cv2.CAP_DSHOW if sys.platform == "win32" else cv2.CAP_ANY
             if not cap.open(self.index, backend):
                 raise RuntimeError(f"Камера {self.index + 1} недоступна. Проверь подключение и разрешения.")
+            if stopping.is_set():
+                return
             if self.stable_fps and backend == cv2.CAP_DSHOW:
                 # The driver still chooses a supported resolution and delivered rate.
                 cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
@@ -308,16 +361,22 @@ class Camera(QThread):
             arrivals = deque(maxlen=96)
             brightness = deque(maxlen=30)
             last_frame = time.monotonic()
-            while not self.isInterruptionRequested():
+            while not stopping.is_set():
                 if self._driver_settings_requested.is_set():
                     self._driver_settings_requested.clear()
                     if controls and not controls.restore():
                         self._mode("restore_failed", "Драйвер не подтвердил восстановление выдержки.")
                     trial_finished = True
+                    with self._changed:
+                        self._driver_settings_open = True
                     try:
                         opened = cap.set(cv2.CAP_PROP_SETTINGS, 0)
                     except cv2.error:
                         opened = False
+                    finally:
+                        with self._changed:
+                            self._driver_settings_open = False
+                            self._last_capture = time.monotonic()
                     if opened:
                         self._mode("manual", "Панель настроек запрошена у драйвера.")
                     elif self.fps_control_mode != "restore_failed":
@@ -326,9 +385,13 @@ class Camera(QThread):
                     brightness.clear()
                     last_frame = time.monotonic()
                 ok, frame = cap.read()
+                if stopping.is_set():
+                    break
                 now = time.monotonic()
                 if ok and frame is not None and frame.size:
                     last_frame = now
+                    with self._changed:
+                        self._last_capture = now
                     arrivals.append(now)
                     while len(arrivals) > 2 and now - arrivals[1] >= 1.5:
                         arrivals.popleft()
@@ -370,8 +433,9 @@ class Camera(QThread):
                                            if restored else "Драйвер не подтвердил восстановление параметров.")
                             trial_finished = True
                     with self._changed:
-                        self._pending = (now, frame, capture_fps)
-                        self._changed.notify()
+                        if not stopping.is_set():
+                            self._pending = (now, frame, capture_fps)
+                            self._changed.notify()
                 elif now - last_frame >= 1.8:
                     raise RuntimeError("Камера перестала отдавать изображение. Проверь подключение.")
                 else:
@@ -382,24 +446,35 @@ class Camera(QThread):
             _LOG.exception("Camera read failed")
             failure = "Не удалось получить изображение с камеры"
         finally:
-            try:
-                if controls and not controls.restore():
-                    self._mode("restore_failed", "Драйвер не подтвердил восстановление выдержки.")
-                if cap is not None:
-                    cap.release()
-            finally:
-                scope.close()
+            # Report failure before potentially blocking driver cleanup.
+            if not stopping.is_set():
                 with self._changed:
                     self._capture_error = failure
                     self._changed.notify_all()
+            try:
+                try:
+                    if controls and not controls.restore():
+                        self._mode("restore_failed", "Драйвер не подтвердил восстановление выдержки.")
+                finally:
+                    if cap is not None:
+                        cap.release()
+            finally:
+                try:
+                    scope.close()
+                finally:
+                    lock.release()
 
     def run(self):
         self._observation = None
         self._pending = None
         self._capture_error = None
+        self._last_capture = None
+        self._driver_settings_open = False
         self.error = None
         self.status = "Подключаем камеру"
-        reader = Thread(target=self._capture, name="gaze-camera", daemon=True)
+        started = time.monotonic()
+        stopping = self._reader_stop = Event()
+        reader = Thread(target=self._capture, args=(stopping,), name="gaze-camera", daemon=True)
         reader.start()
         pipeline = None
         try:
@@ -411,8 +486,18 @@ class Camera(QThread):
                     )
                     pending, self._pending = self._pending, None
                     failure = self._capture_error
+                    last_capture = self._last_capture
+                    settings_open = self._driver_settings_open
                 if failure:
                     self.error = failure
+                    break
+                now = time.monotonic()
+                if last_capture is None and now - started >= _CAPTURE_START_TIMEOUT:
+                    self.error = "Камера не начала передавать изображение. Проверь подключение."
+                    break
+                if (last_capture is not None and not settings_open
+                        and now - last_capture >= _CAPTURE_TIMEOUT):
+                    self.error = "Камера перестала отдавать изображение. Проверь подключение."
                     break
                 if pending is None or self.isInterruptionRequested():
                     continue
@@ -434,6 +519,7 @@ class Camera(QThread):
             _LOG.exception("Vision pipeline failed")
             self.error = "Не удалось запустить отслеживание взгляда"
         finally:
+            stopping.set()
             self.requestInterruption()
             self._observation = None
             self.status = self.error or "Камера выключена"
@@ -441,4 +527,6 @@ class Camera(QThread):
                 if pipeline is not None:
                     pipeline.close()
             finally:
-                reader.join()
+                # OpenCV camera backends can block in read/open/release. Only
+                # the reader owns VideoCapture, and may finish after this worker.
+                reader.join(timeout=0.4)

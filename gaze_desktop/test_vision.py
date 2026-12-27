@@ -1,4 +1,5 @@
 import math
+from threading import Event
 import time
 import unittest
 from unittest.mock import patch
@@ -69,6 +70,22 @@ class VisionTests(unittest.TestCase):
             [-math.sin(theta), 0, math.cos(theta)],
         ])
         np.testing.assert_allclose(vision._head_angles(matrix), (theta, 0, 0), atol=1e-12)
+        reflected = np.diag([1, 1, -1, 1])
+        with self.assertRaises(ValueError):
+            vision._head_angles(reflected)
+
+    def test_eye_visibility_requires_iris_and_lids_in_frame_and_visible(self):
+        y, x = np.indices((80, 120))
+        gray = (90 + (x + y) % 17 * 3).astype(np.uint8)
+        eye = vision._EYES[0]
+        points = np.full((478, 2), [35., 30.])
+        points[33], points[133] = [20., 30.], [50., 30.]
+        for top, bottom in eye[3]:
+            points[top], points[bottom] = [35., 26.], [35., 34.]
+        self.assertGreaterEqual(vision._eye_visibility(gray, points, eye, 30), .60)
+        self.assertEqual(vision._eye_visibility(np.full_like(gray, 80), points, eye, 30), 0)
+        points[469, 0] = 1
+        self.assertEqual(vision._eye_visibility(gray, points, eye, 30), 0)
 
     def test_bundled_model_and_light_gate(self):
         fixture_path = vision.MODEL_PATH.parents[1] / "test_face.jpg"
@@ -89,6 +106,12 @@ class VisionTests(unittest.TestCase):
             self.assertIsNone(black.features)
             self.assertIsNone(black.frame)
             self.assertEqual(black.quality, 0)
+            invalid = pipeline.process(np.empty((0, 0, 3), dtype=np.uint8), preview=False)
+            self.assertIsNone(invalid.features)
+            self.assertIn("некорректный кадр", invalid.message)
+            stale = pipeline.process(fixture, observation.timestamp, preview=False)
+            self.assertIsNone(stale.features)
+            self.assertIn("не по порядку", stale.message)
         finally:
             pipeline.close()
 
@@ -204,6 +227,56 @@ class VisionTests(unittest.TestCase):
         self.assertTrue(capture.released)
         self.assertIsNotNone(camera.error)
         self.assertIsNone(camera.snapshot())
+
+    def test_camera_reports_a_blocked_read_and_releases_when_it_returns(self):
+        blocked = Event()
+        unblock = Event()
+        released = Event()
+
+        class Capture:
+            served = False
+
+            def open(self, index, backend):
+                return True
+
+            def set(self, key, value):
+                return True
+
+            def read(self):
+                if self.served:
+                    blocked.set()
+                    unblock.wait(3)
+                self.served = True
+                return True, np.ones((16, 16, 3), dtype=np.uint8)
+
+            def release(self):
+                released.set()
+
+        class Pipeline:
+            def process(self, frame, timestamp, preview):
+                return vision.Observation(timestamp, (0.5,) * 10, .95, False, "Глаза в кадре")
+
+            def close(self):
+                pass
+
+        with patch.object(vision, "_CAPTURE_TIMEOUT", .35), \
+                patch.object(vision.cv2, "VideoCapture", return_value=Capture()), \
+                patch.object(vision, "VisionPipeline", Pipeline):
+            camera = vision.Camera(4)
+            camera.start()
+            try:
+                self.assertTrue(blocked.wait(1))
+                self.assertTrue(camera.wait(1500))
+                self.assertIn("перестала отдавать", camera.error)
+                self.assertIsNone(camera.snapshot())
+                self.assertFalse(released.is_set())
+                second = vision.Camera(4)
+                second.start()
+                self.assertTrue(second.wait(1000))
+                self.assertIn("занята предыдущим запуском", second.error)
+            finally:
+                unblock.set()
+                self.assertTrue(released.wait(1))
 
 
 if __name__ == "__main__":
