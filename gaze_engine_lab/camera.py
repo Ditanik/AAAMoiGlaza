@@ -7,7 +7,7 @@ import sys
 
 import cv2
 import numpy as np
-from gaze_desktop.vision import VisionPipeline, MODEL_PATH
+from gaze_desktop.vision import VisionPipeline, MODEL_PATH, _head_angles
 from pathlib import Path
 from hashlib import sha256
 
@@ -42,11 +42,18 @@ class Landmarks:
     def __init__(self, detector):
         self.detector = detector
         self.points = None
+        self.angles = None
 
     def detect_for_video(self, image, timestamp):
         result = self.detector.detect_for_video(image, timestamp)
         if result.face_landmarks:
             self.points = np.array([(p.x, p.y) for p in result.face_landmarks[0]])
+            transforms = getattr(result,"facial_transformation_matrixes",())
+            if len(transforms):
+                try:
+                    self.angles = _head_angles(transforms[0])
+                except ValueError:
+                    self.angles = None
         return result
 
     def close(self):
@@ -60,6 +67,7 @@ class Analyzer(VisionPipeline):
 
     def analyze(self, engine, frame, t):
         self._landmarker.points = None
+        self._landmarker.angles = None
         obs = self.process(frame, t, preview=False)
         points = self._landmarker.points
         eyes = []
@@ -89,6 +97,7 @@ class Capture(Thread):
         self.pending = self.error = None
         self.count = 0
         self.owner_lock = None
+        self.hd = False
         self.timestamps = deque(maxlen=4096)
 
     def count_between(self, start, end):
@@ -106,6 +115,9 @@ class Capture(Thread):
                     "Камера недоступна. Проверьте номер, разрешения и другие приложения."
                 )
             cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+            if self.hd:
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH,1280)
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT,720)
             cap.set(cv2.CAP_PROP_FPS, 30)
             times = deque(maxlen=32)
             while not self.stop.is_set():

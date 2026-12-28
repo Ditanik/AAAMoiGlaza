@@ -7,6 +7,7 @@ from time import monotonic
 import psutil
 import numpy as np
 from .camera import Analyzer, Capture
+from .personal import PERSONAL, PersonalEngine
 
 BASE = "AAAMoiGlaza · MediaPipe"
 OV = "OpenVINO · ADAS 0002"
@@ -21,7 +22,9 @@ class Geometry:
         pass
 
 
-def build(name, device="CPU"):
+def build(name, device="CPU",with_gf=True):
+    if name==PERSONAL:
+        return PersonalEngine(with_gf)
     if name == BASE:
         return Geometry()
     if name == OV:
@@ -52,14 +55,17 @@ class Sample:
     cpu: float
     ram: float
     gpu_mib: float | None = None
+    angles: tuple | None = None
 
 
 class Worker(Thread):
     _camera_locks = {}
 
-    def __init__(self, index, name, device):
+    def __init__(self, index, name, device, with_gf=True,hd=False):
         super().__init__(daemon=True)
         self.capture = Capture(index)
+        self.capture.hd = hd
+        self.with_gf = with_gf
         self.name, self.device = name, device
         self.done = Event()
         self.queue = Queue(4)
@@ -68,7 +74,7 @@ class Worker(Thread):
     def run(self):
         analyzer = engine = None
         try:
-            engine = build(self.name, self.device)
+            engine = build(self.name, self.device,self.with_gf)
             analyzer = Analyzer()
             proc = psutil.Process()
             cpu = proc.cpu_percent()
@@ -91,7 +97,8 @@ class Worker(Thread):
                     break
                 first = False
                 t, seq, fps, frame = packet
-                obs, eyes, x = analyzer.analyze(engine, frame, t)
+                analysis_frame = engine.prepare(frame) if self.name==PERSONAL else frame
+                obs, eyes, x = analyzer.analyze(engine, analysis_frame, t)
                 now = monotonic()
                 if now - last_cpu >= 0.5:
                     cpu, last_cpu = proc.cpu_percent(), now
@@ -113,6 +120,7 @@ class Worker(Thread):
                     cpu,
                     proc.memory_info().rss / 2**20,
                     gpu,
+                    analyzer._landmarker.angles,
                 )
                 try:
                     self.queue.put_nowait(sample)

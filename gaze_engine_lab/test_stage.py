@@ -104,6 +104,67 @@ class StageTests(unittest.TestCase):
         stage.consume(self.sample(monotonic(), np.array([0.4, 0.4])))
         self.assertFalse(stage.rows)
 
+    def test_relative_mode_uses_only_preceding_center(self):
+        from .precision import RELATIVE
+        stage=self.stage(RELATIVE)
+        start=monotonic()
+        stage.since=stage.fix.start=stage.fix.last=start
+        for i in range(7):
+            t=start+.62+i*.13
+            with patch("gaze_engine_lab.stage.monotonic",return_value=t+.01):
+                stage.consume(self.sample(t,np.array([.65,.3])))
+        self.assertFalse(stage.anchoring)
+        self.assertEqual(stage.rows,[])
+        stage.repaint()
+        stage.since-=1.
+        stage.consume(self.sample(monotonic(),np.array([.8,.7])))
+        np.testing.assert_allclose(stage.rows[0]["pred"],[.65,.9])
+        self.assertEqual(next(iter(stage.comparison.values()))[0]["pred"],[.8,.7])
+        np.testing.assert_allclose(stage.comparison["Привязка только X"][0]["pred"],[.65,.7])
+        np.testing.assert_allclose(stage.comparison["Привязка только Y"][0]["pred"],[.8,.9])
+
+    def test_partial_head_validation_never_unlocks_pointer(self):
+        stage = self.stage(SCENARIOS[0])
+        stage.personal = stage.aligning = True
+        stage.profile = dict(self.profile, model={"head": {}}, head_fit="full", alignment_s=30)
+        with patch.object(ui, "paired_reports", return_value=(True, "ok")):
+            self.lab.completed(stage)
+        self.assertEqual(stage.task, ui.HEAD_TEST)
+        self.assertFalse(self.lab.cursor_button.isEnabled())
+        QTest.keyClick(stage, Qt.Key.Key_Escape)
+        self.assertIsNone(self.lab.stage)
+        self.assertFalse(self.lab.cursor_button.isEnabled())
+
+    def test_bad_fit_keeps_previous_profile_and_releases_stage(self):
+        stage = self.stage(CAL)
+        stage.personal = True
+        self.lab.cursor_button.setEnabled(True)
+        with patch.object(ui, "fit_personal", side_effect=ValueError("Плохая фиксация")), \
+                patch.object(ui.QMessageBox, "warning") as warn:
+            self.lab.completed(stage)
+        warn.assert_called_once()
+        self.assertIsNone(self.lab.stage)
+        self.assertIs(self.lab.profile, self.profile)
+        self.assertFalse(self.lab.cursor_button.isEnabled())
+        self.assertFalse(self.lab.path().exists())
+
+    def test_virtual_exercise_does_not_arm_system_cursor(self):
+        from .pilot import Pilot
+        self.lab.engine.setCurrentText(ui.PERSONAL)
+        self.lab.profile = dict(self.profile, key=self.lab.key())
+        self.lab.latest = self.sample(monotonic(), np.array([.5,.5]))
+        self.lab.worker = object()
+        self.addCleanup(setattr, self.lab, "worker", None)
+        self.lab.timer.stop()
+        with patch.object(ui, "Pointer") as system_pointer:
+            self.lab.pilot_button.click()
+            self.assertIsInstance(self.lab.stage, Pilot)
+            self.app.processEvents()
+            QTest.keyClick(self.lab.stage, Qt.Key.Key_Escape)
+            self.assertIsNone(self.lab.stage)
+            self.assertFalse(self.lab.cursor_button.isEnabled())
+            system_pointer.assert_not_called()
+
     def test_13_fixations_save_only_after_last(self):
         self.lab.mode.setCurrentIndex(1)
         stage = self.stage(CAL, 1)

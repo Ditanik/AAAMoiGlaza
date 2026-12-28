@@ -92,6 +92,9 @@ def _svr(payload):
 
 
 def predict(model, x):
+    if "personal" in model:
+        from .personal import estimate
+        return estimate(model,x)
     if "svr" in model:
         return _svr(model["svr"]).predict(x)
     if "gazetrack" in model:

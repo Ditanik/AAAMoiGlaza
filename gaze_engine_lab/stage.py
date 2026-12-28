@@ -8,8 +8,11 @@ from PyQt6.QtWidgets import QWidget
 import numpy as np
 from .calibration import CHECK, GRID, EXTENDED, POSE, PATHS, Fixation, predict
 from .runtime import Filter
+from .personal import PERSONAL, ROUTE, TRAIN, controls, FINAL, FRESH
+from .precision import ZOOM_TASK, ZOOM_POINTS, Focus, Lens, inside,RELATIVE,RELATIVE_POINTS
+from .head import HEAD_TEST, TEST_POINT, CUES, pose_ok
 
-MODES = ["9 точек", "13 точек", "13 с изменением позы", "Движение · 6 проходов"]
+MODES = ["9 точек", "13 точек", "13 с изменением позы", "Движение · 6 проходов",ROUTE]
 SCENARIOS = [
     "Независимая проверка",
     "Неподвижная цель",
@@ -41,6 +44,22 @@ class Stage(QWidget):
         self.profile, self.smooth = profile, smooth
         self.setCursor(Qt.CursorShape.BlankCursor)
         self.filter = Filter()
+        self.personal = self.settings["engine"]==PERSONAL
+        if self.personal:
+            from .fixfilter import GazeFilter
+            self.filter = GazeFilter()
+        self.comparison = {}
+        self.aligning = False
+        self.full_head = False
+        self.turn_start = 5
+        self.turn_tip = ""
+        self.neutral_angles = []
+        self.zoom = task==ZOOM_TASK
+        self.zoom_trials = []
+        self.anchor_times = []
+        self.unconfirmed = []
+        self.focus = Focus()
+        self.lens = Lens()
         self.raw = self.filtered = None
         self.message = ""
         self.rows, self.groups, self.selections = [], [], []
@@ -51,8 +70,16 @@ class Stage(QWidget):
         self.targets = CHECK
         self.duration = 2.25
         self.grace = 0.65
-        if task == CAL:
-            self.targets = (GRID, EXTENDED, POSE, PATHS)[mode]
+        if task==RELATIVE:
+            self.targets = RELATIVE_POINTS
+        elif self.zoom:
+            self.targets = ZOOM_POINTS
+            self.grace,self.duration = .75,1.9
+        elif task==HEAD_TEST:
+            self.targets = [TEST_POINT]*5
+            self.grace,self.duration = 1.65,3.55
+        elif task == CAL:
+            self.targets = (GRID, EXTENDED, POSE, PATHS, TRAIN)[mode]
         elif task == SCENARIOS[1]:
             self.targets = CHECK[:3]
         elif task in (SCENARIOS[2], SCENARIOS[5]):
@@ -81,6 +108,8 @@ class Stage(QWidget):
         elif task in SCENARIOS[6:]:
             self.targets = [CHECK[4]] * 3
             self.grace, self.duration = 1.65, 4.5
+        elif self.personal and profile and "alignment" in profile["model"]:
+            self.targets = FRESH
         self.reset()
 
     def reset(self):
@@ -91,12 +120,20 @@ class Stage(QWidget):
         self.choice = self.hover = None
         self.hover_t = self.hover_last = 0
         self.message = ""
+        self.turn_tip = ""
+        self.anchoring = self.task==RELATIVE
+        self.wait_turn = self.task==HEAD_TEST and self.index>0
+        self.pose_since = None
+        if self.zoom:
+            self.focus = Focus()
+            self.lens = Lens()
+            self.first = None
         self.update()
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key.Key_Escape:
             self.close()
-        elif self.task == CAL and event.key() == Qt.Key.Key_Space:
+        elif (self.task == CAL or self.anchoring) and event.key() == Qt.Key.Key_Space:
             self.reset()
 
     def closeEvent(self, event):
@@ -117,12 +154,117 @@ class Stage(QWidget):
     def advance(self):
         self.index += 1
         if self.index == len(self.targets):
-            self.close()
+            if not (self.task==CAL and self.personal or self.aligning and self.task in (SCENARIOS[0],HEAD_TEST)):
+                self.close()
             self.host.completed(self)
         else:
             self.reset()
 
+    def start_check(self,profile):
+        """Continue fullscreen so a completed fit cannot be mistaken for a test."""
+        self.profile = profile
+        self.task = SCENARIOS[0]
+        self.targets = FINAL if self.full_head else FRESH if self.aligning else CHECK
+        self.index = 0
+        self.groups.clear()
+        self.started = monotonic()
+        self.reset()
+
+    def start_zoom(self):
+        self.task = ZOOM_TASK
+        self.targets = ZOOM_POINTS
+        self.zoom = True
+        self.index = self.captured = 0
+        self.rows = []
+        self.comparison = {}
+        self.started = monotonic()
+        self.grace,self.duration = .75,1.9
+        self.reset()
+
+    def start_head_test(self):
+        self.task = HEAD_TEST
+        self.targets = [TEST_POINT]*5
+        self.rows = []
+        self.comparison = {}
+        self.index = self.captured = 0
+        self.started = monotonic()
+        self.grace,self.duration = 1.65,3.55
+        self.reset()
+
+    def guide(self,s,dt):
+        test = self.task==HEAD_TEST
+        i = self.index if test else self.index-self.turn_start+1
+        angles = getattr(s,"angles",None)
+        if angles is None and s.obs.features is not None:
+            angles = s.obs.features[4:7]
+        if test and i==0:
+            if dt>=self.grace and angles is not None and s.features is not None:
+                self.neutral_angles.append(angles[:2])
+            return
+        if i<=0:
+            return
+        if angles is None:
+            self.turn_tip = "Лицо пропало. Уменьшите поворот"
+            self.pose_since = None
+            return
+        if test and not self.neutral_angles:
+            self.turn_tip = "Нет нейтральной позы"
+            return
+        origin = np.median(self.neutral_angles,0) if test else np.median(
+            self.groups[self.turn_start-1 if self.full_head else 0][:,4:6],axis=0)
+        delta = np.degrees(np.asarray(angles[:2])-origin)
+        if i==5:
+            self.turn_tip = f"Вернитесь к 0°  •  отклонение {np.max(abs(delta)):.1f}°"
+            return
+        axis = 0 if i<=2 else 1
+        angle = abs(delta[axis])
+        lo,hi = (4,8) if i<=2 else (3,6)
+        status = "ещё немного" if angle<lo else ("уменьшите" if angle>hi else "удерживайте")
+        reverse = False
+        if i in (2,4):
+            if test:
+                prev = [r["pose"][axis] for r in self.rows if r["trial"]==i-1 and r["pose"]]
+            else:
+                prev = self.groups[-1][:,4+axis]
+            if len(prev) and (np.median(prev)-origin[axis])*delta[axis]>0:
+                status = "поверните в другую сторону"
+                reverse = True
+        if test and self.wait_turn:
+            if not reverse and lo<=angle<=hi and s.features is not None:
+                if self.pose_since is None:
+                    self.pose_since = s.t
+                if s.t-self.pose_since>=.32:
+                    self.wait_turn = False
+                    self.since = None
+                    self.update()
+            else:
+                self.pose_since = None
+        self.turn_tip = f"{angle:.1f}°  /  нужно {lo}–{hi}°   •   {status}"
+
+    def zoom_step(self,now):
+        point = self.focus.fixation(now)
+        if point is None:
+            if now-self.since<4:
+                self.message = "Удерживайте взгляд на точке"
+                return
+        elif self.lens.level==0:
+            self.first = point.tolist()
+        if point is not None and self.lens.level<2:
+            self.lens.magnify(point)
+            if inside(self.lens.onscreen(self.targets[self.index])):
+                self.since = None
+                self.focus = Focus()
+                self.message = ""
+                self.update()
+                return
+            point = None
+        final = self.lens.original(point).tolist() if point is not None else None
+        self.zoom_trials.append(dict(target=self.targets[self.index],first=self.first,final=final,t=now-self.started))
+        self.advance()
+
     def target(self, elapsed):
+        if self.anchoring:
+            return (.5,.5)
         val = self.targets[self.index]
         if self.motion:
             start, end = map(np.array, val)
@@ -143,6 +285,21 @@ class Stage(QWidget):
             self.message = "Нет свежего кадра"
         if self.since is not None and not self.retry:
             dt = now - self.since
+            if self.anchoring:
+                if dt>10:
+                    self.retry=True
+                self.update()
+                return
+            if self.wait_turn:
+                if dt>8:
+                    self.unconfirmed.append(self.index)
+                    self.wait_turn=False
+                    self.since=None
+                self.update()
+                return
+            if self.zoom and dt>=self.duration:
+                self.zoom_step(now)
+                return
             if self.motion and dt >= 5.1:
                 if len(self.block) >= 12 and len({b[2] for b in self.block}) == 4:
                     self.groups.append(self.block)
@@ -181,6 +338,10 @@ class Stage(QWidget):
             return
         self.last_frame = s.t
         dt = s.t - self.since
+        if self.task==HEAD_TEST or (self.aligning and self.task==CAL):
+            self.guide(s,dt)
+            if self.wait_turn or self.since is None:
+                return
         x = s.features if monotonic() - s.t < 0.5 else None
         self.message = (
             ""
@@ -194,7 +355,14 @@ class Stage(QWidget):
                     if all(v is not None for v in labels):
                         self.block.append((x, labels, int(dt - 0.8)))
                 return
-            if self.mode == 2 and self.index >= 9 and x is not None:
+            if self.aligning and self.index>=self.turn_start and x is not None:
+                neutral = np.median(self.groups[self.turn_start-1 if self.full_head else 0][:,4:6],0)
+                previous = np.median(self.groups[-1][:,4:6],0)
+                turn = self.index-self.turn_start+1
+                if not pose_ok(turn,x[4:6],neutral,previous):
+                    x = None
+                    self.message = "Нужен небольшой поворот, взгляд на точке"
+            elif self.mode == 2 and self.index >= 9 and x is not None:
                 yaw, scale = s.obs.features[4], s.obs.features[-1]
                 base = self.neutral
                 if self.index == 9:
@@ -223,6 +391,21 @@ class Stage(QWidget):
             self.raw = None
             self.message = "Некорректный прогноз"
         self.filtered = self.filter.update(s.t, self.raw)
+        if self.anchoring:
+            group = self.fix.push(s.t,s.obs.features,self.raw)
+            self.message = self.message or self.fix.message
+            if group is not None:
+                self.origin = np.median(group,0)
+                self.anchor_times.append(dt)
+                self.anchoring = False
+                self.since = None
+                self.painted = []
+                self.update()
+            return
+        if self.zoom:
+            if dt>=self.grace:
+                self.focus.add(s.t,self.raw)
+            return
         if self.task == LIVE or dt < self.grace or dt > self.duration:
             return
         target = self.at(s.t)
@@ -246,7 +429,7 @@ class Stage(QWidget):
                 target=list(target),
                 pred=None if xy is None else xy.tolist(),
                 hit=hit,
-                pose=list(s.obs.features[4:]) if s.obs.features else None,
+                pose=list(s.obs.features[4:]) if s.obs.features is not None else None,
                 latency_ms=s.latency,
                 cpu=s.cpu,
                 ram=s.ram,
@@ -254,6 +437,32 @@ class Stage(QWidget):
                 gpu_mib=getattr(s, "gpu_mib", None),
             )
         )
+        if self.task==RELATIVE:
+            self.comparison.setdefault("Без привязки к центру",[]).append(self.rows[-1].copy())
+            for axis, name in enumerate(("Привязка только X", "Привязка только Y")):
+                row = self.rows[-1].copy()
+                if xy is not None:
+                    point = xy.copy()
+                    point[axis] += .5 - self.origin[axis]
+                    row.update(pred=point.tolist(), hit=bool(np.all(abs(point-target)<=(.055,.075))))
+                self.comparison.setdefault(name, []).append(row)
+            if xy is not None:
+                delta_xy = xy-self.origin+.5
+                self.rows[-1].update(pred=delta_xy.tolist(),hit=bool(
+                    np.all(abs(delta_xy-target)<=(.055,.075))))
+        if self.personal and self.task in (SCENARIOS[0],HEAD_TEST):
+            model = self.profile["model"]
+            extras = {}
+            if self.task==SCENARIOS[0]:
+                extras = controls(model,x)
+                extras["Мой взгляд · фильтр"] = self.filtered
+            if "head" in model:
+                baseline = {k:v for k,v in model.items() if k!="head"}
+                extras["Без поправки на поворот"] = predict(baseline,x) if x is not None else None
+            for name,estimate in extras.items():
+                extra_hit = estimate is not None and bool(np.all(np.abs(estimate-target)<=(.055,.075)))
+                self.comparison.setdefault(name,[]).append(dict(
+                    self.rows[-1],pred=None if estimate is None else estimate.tolist(),hit=extra_hit))
 
     def paintEvent(self, event):
         if self.index >= len(self.targets):
@@ -264,7 +473,7 @@ class Stage(QWidget):
             self.fix = Fixation(now)
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.fillRect(self.rect(), QColor("#192432"))
+        p.fillRect(self.rect(), QColor("#344656" if self.personal else "#192432"))
         w, h = self.width(), self.height()
 
         def dot(xy, color, r):
@@ -285,9 +494,19 @@ class Stage(QWidget):
                     hint += "   •   прогноз за экраном: %.2f, %.2f" % tuple(self.raw)
         else:
             xy = self.target(now - self.since)
+            if self.zoom:
+                xy = tuple(self.lens.onscreen(xy))
             self.painted.append((now, xy))
             hint = f"{self.task}   {self.index + 1}/{len(self.targets)}   "
-            if self.task == CAL and self.mode == 2 and self.index >= 9:
+            if self.anchoring:
+                hint += "Смотрите в центр оранжевой точки"
+            elif self.zoom:
+                hint += f"Снова найдите точку  •  ×{self.lens.factor:g}"
+            elif self.aligning and self.task==CAL:
+                hint += CUES[max(0,self.index-self.turn_start+1)]+" • смотрите на точку"
+            elif self.task==HEAD_TEST:
+                hint += CUES[self.index]+" • смотрите на точку"
+            elif self.task == CAL and self.mode == 2 and self.index >= 9:
                 hint += POSE_HINT[self.index - 9]
             elif self.task in SCENARIOS[6:]:
                 cues = POSE_HINT[:2] if self.task == SCENARIOS[6] else POSE_HINT[2:]
@@ -302,9 +521,19 @@ class Stage(QWidget):
                 p.setPen(QPen(QColor("white")))
                 p.drawText(rect, Qt.AlignmentFlag.AlignCenter, label)
             if not self.keys:
-                dot(xy, "#69e7cc", 14)
+                if self.task==HEAD_TEST or (self.aligning and self.task==CAL and self.index>=self.turn_start):
+                    cue = CUES[self.index if self.task==HEAD_TEST else self.index-self.turn_start+1]
+                    p.setPen(QColor("white"))
+                    p.drawText(QRectF(0,xy[1]*h-70,w,36),Qt.AlignmentFlag.AlignCenter,cue)
+                    p.drawText(QRectF(0,xy[1]*h+32,w,36),Qt.AlignmentFlag.AlignCenter,self.turn_tip)
+                dot(xy, "#ffb34e" if self.anchoring else "#69e7cc", 14)
                 dot(xy, "#192432", 6)
                 dot(xy, "white", 2)
+                if (self.task==CAL and not self.motion) or self.anchoring:
+                    p.setPen(QPen(QColor("#bdfbec"),2))
+                    span = self.fix.window[-1][0]-self.fix.window[0][0] if self.fix.window else 0
+                    fraction = min(len(self.fix.window)/7,span/.72,1.)
+                    p.drawArc(QRectF(xy[0]*w-19,xy[1]*h-19,38,38),90*16,-int(5760*fraction))
         p.setPen(QColor("white"))
         p.drawText(20, 30, hint)
         footer = "Esc — выход    " + ("Пробел — повтор    " if self.task == CAL else "")
