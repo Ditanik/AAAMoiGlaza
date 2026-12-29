@@ -1,6 +1,6 @@
 """Fit residual sensitivity to turning the head while fixating one location."""
 import numpy as np
-from .personal import ANCHORS, align, estimate
+from .personal import ANCHORS, align, estimate, pose_distance
 
 HEAD = "Привязка и повороты головы"
 FULL = "Новая калибровка с поворотами"
@@ -23,15 +23,44 @@ def pose_ok(i,pose,neutral,previous):
     return bool(opposite and minimum<=abs(delta[axis])<.27)
 
 
-def session_geometry(model):
+def session_geometry(model,current=None):
+    if "session_pose" in model:
+        return np.asarray(model["session_pose"])
+    if current is not None and model.get("sessions"):
+        model = min([model,*model["sessions"]],key=lambda m:pose_distance(m,current))
     return np.asarray(model["personal"]["iris_pose:0.2"]["params"][0][2:])
+
+
+def direction_mismatch(model,geometry,center=None):
+    """Relative steering has its own freshly observed neutral position."""
+    if "personal" not in model:
+        return ""
+    if geometry is None or len(geometry)<10 or not np.isfinite(geometry[:10]).all():
+        return "Не видно лица"
+    current = np.asarray(geometry[4:10])
+    reference = session_geometry(model,current)
+    if (reference[5]<=0 or abs(current[5]/reference[5]-1)>.32
+            or np.max(abs(current[3:5]-reference[3:5]))>.16
+            or np.max(abs(current[:3]-reference[:3]))>.38):
+        return "Камера или посадка сильно изменились. Проверьте экран и расстояние до камеры."
+    if center is not None:
+        if (center[5]<=0 or abs(current[5]/center[5]-1)>.18
+                or np.max(abs(current[3:5]-center[3:5]))>.09
+                or np.max(abs(current[:3]-center[:3]))>.25):
+            return "Поза изменилась • пробел — заново задать центр"
+    return ""
 
 
 def mismatch(model,geometry):
     if "personal" not in model or geometry is None:
         return ""
-    reference = session_geometry(model)
     current = np.asarray(geometry[4:10])
+    reference = session_geometry(model,current)
+    if "seating" in model and "session_pose" not in model:
+        seat = model["seating"]
+        slack = np.array([.055,.055,.055,.012,.012,.035*reference[5]])
+        if np.any(abs(current-seat["origin"]) > seat["radius"]+slack):
+            return "Поза вне измеренного диапазона. Вернитесь ближе к обычной посадке."
     ratio = current[-1]/max(reference[-1],1e-6)
     if abs(ratio-1)>.15:
         return f"Масштаб лица изменился на {ratio-1:+.0%}. " + (

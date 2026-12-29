@@ -11,12 +11,63 @@ RATES = (7.5, 10, 15, 30)
 
 
 class SteeringTests(unittest.TestCase):
+    def test_one_bad_center_frame_does_not_suppress_upward_reach(self):
+        s = Steering(SCREEN,(.5,.5),speed=.5)
+        s.hold_radius = 90
+        s.tune_vertical([.34]*7,[.78]*7,[.5]*6+[.68])
+        self.assertAlmostEqual(s.vertical_gains[0],1.75)
+        self.assertAlmostEqual(s.vertical_gains[1],1.)
+        for i in range(40):
+            s.update(i*.09,(.5,.34))
+        self.assertLessEqual(abs(s.position[1]-.22)*SCREEN[1],36)
+
+    def test_follow_stops_at_each_target_and_ignores_short_excursions(self):
+        from .pilot import TARGETS
+        for rate in RATES:
+            s = Steering(SCREEN,(.5,.5),speed=.5)
+            s.hold_radius = 90
+            now = 0.
+            for target in TARGETS:
+                for _ in range(round(4*rate)):
+                    now += 1/rate
+                    s.update(now,target)
+                self.assertEqual(s.state,"Центр")
+                self.assertLess(np.linalg.norm((s.position-target)*SCREEN),70)
+                parked = s.position
+                for shift in [(80,0),(-78,0),(0,78),(0,-78),(500,0),(0,0)]:
+                    now += 1/rate
+                    s.update(now,parked+np.array(shift)/SCREEN)
+                    np.testing.assert_array_equal(s.position,parked)
+
+    def test_follow_does_not_resume_on_one_frame_after_loss(self):
+        s = Steering(SCREEN,(.5,.5))
+        s.hold_radius = 90
+        s.update(1,(.9,.9))
+        s.update(1.11,(.9,.9))
+        s.update(1.21,None)
+        frozen = s.position
+        s.update(1.31,(.9,.9))
+        np.testing.assert_array_equal(s.tick(1.4),frozen)
+        self.assertEqual(s.state,"Проверка")
+
     def setUp(self):
         self.start = (0.32, 0.62)
         self.steering = Steering(SCREEN, ORIGIN, self.start)
 
     def update(self, t, dx=0, dy=0):
         return self.steering.update(t, (ORIGIN[0] + dx, ORIGIN[1] + dy))
+
+    def test_invalid_or_noisy_vertical_measurement_does_not_amplify(self):
+        self.steering.tune_vertical([ORIGIN[1]+.2]*7, [ORIGIN[1]-.1]*7)
+        self.assertEqual(self.steering.vertical_gains,(1.,1.))
+        self.steering.tune_vertical([float("nan")]*8, ORIGIN[1]+np.array([.01,.03,.10,.21,.23]))
+        self.assertEqual(self.steering.vertical_gains,(1.,1.))
+        jitter = ORIGIN[1]+np.array([-.08,.08,0,.08,-.08,.04,0])
+        self.steering.tune_vertical([ORIGIN[1]-.12]*7,[ORIGIN[1]+.1]*7,jitter)
+        self.assertLessEqual(max(self.steering.vertical_gains),1.01)
+        for i in range(10):
+            self.update(i*.1,dy=.08)
+        np.testing.assert_allclose(self.steering.position,self.start)
 
     def test_biased_noisy_center_never_drifts(self):
         rng = np.random.default_rng(9071)

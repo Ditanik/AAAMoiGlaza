@@ -169,16 +169,48 @@ def fit_personal(groups,targets,with_gf):
         except ValueError:
             # A constant source cannot form an independent control.
             continue
-    return dict(personal=models,with_gf=with_gf,controls=refs)
+    model = dict(personal=models,with_gf=with_gf,controls=refs)
+    if len(y)==len(TRAIN) and np.array_equal(y,TRAIN):
+        # Estimate systematic contraction from repeated perimeter fixations.
+        # Apply only when both sides agree, and regularize toward unit gain.
+        points = np.stack([np.median([estimate(model,x) for x in g],0) for g in groups])
+        for axis in range(2):
+            low,high = y[:,axis].min(),y[:,axis].max()
+            lo = points[y[:,axis]==low,axis]
+            hi = points[y[:,axis]==high,axis]
+            left,right = np.median(lo)-low,high-np.median(hi)
+            if (min(left,right)>.012 and max(left,right)<.13 and
+                    np.ptp(lo)<.18 and np.ptp(hi)<.18):
+                gain = min(1.14,1+.8*(left+right)/(high-low))
+                for expert in models.values():
+                    # Preserve the shared 0.5 training center and pose reference.
+                    params = expert["params"]
+                    coef = np.asarray(params[1])
+                    coef[:,axis] *= gain
+                    params[1] = coef.tolist()
+    return model
+
+
+def pose_distance(model,pose):
+    ref = np.asarray(model["personal"]["iris_pose:0.2"]["params"][0][2:])
+    scale = np.array([.14,.14,.14,.038,.038,max(.005,.075*ref[-1])])
+    return np.sum(((pose-ref)/scale)**2)
+
+
+def append_calibration(previous,new):
+    # Keep the original as the permanent reference and the last five additions.
+    if previous["with_gf"] != new["with_gf"]:
+        raise ValueError("Разные настройки камеры")
+    return dict(previous,sessions=[*previous.get("sessions",[])[-4:],new])
 
 
 def estimate(model,x):
-    views = _views(x,model["with_gf"])
-    views["iris_pose"] = _pose_design(np.asarray(x))
-    result = np.zeros(2)
-    for key,expert in model["personal"].items():
-        view = views[key.split(":")[0]]
-        result += _apply(expert["params"],view)*expert["weight"]
+    result = _single(model,x)
+    if model.get("sessions"):
+        members = [model,*model["sessions"]]
+        distances = np.array([pose_distance(m,np.asarray(x[4:10])) for m in members])
+        weights = np.exp(-.5*(distances-distances.min()))
+        result = np.average([result,*[_single(m,x) for m in members[1:]]],axis=0,weights=weights)
     if "alignment" in model:
         result = np.r_[1.,result-.5] @ model["alignment"]+result
     if "head" in model:
@@ -186,7 +218,57 @@ def estimate(model,x):
         delta = np.asarray(x[4:6])-head["origin"]
         radius = np.asarray(head["radius"])
         result += np.clip(delta,-radius,radius) @ head["coef"]
+    if "edge_map" in model:
+        center,negative,positive = np.asarray(model["edge_map"])
+        delta = result-center
+        result = .5+delta*np.where(delta<0,negative,positive)
     return result
+
+
+def _single(model,x):
+    views = _views(x,model["with_gf"])
+    views["iris_pose"] = _pose_design(np.asarray(x))
+    result = np.zeros(2)
+    for key,expert in model["personal"].items():
+        view = views[key.split(":")[0]]
+        result += _apply(expert["params"],view)*expert["weight"]
+    if "seating" in model:
+        seat = model["seating"]
+        radius = np.asarray(seat["radius"])
+        change = np.clip(np.asarray(x[4:10])-seat["origin"], -radius, radius)
+        result += np.clip((change/seat["scale"]) @ seat["weights"], -.20, .20)
+    return result
+
+
+EDGE_POINTS = [(.5,.5),(.055,.075),(.945,.925),(.945,.075),(.055,.925)]
+EDGE_CHECK = [(.04,.5),(.5,.94),(.96,.5),(.5,.06),(.42,.55),
+              (.09,.19),(.87,.86),(.91,.18),(.13,.83)]
+
+
+def refine_edges(model, groups):
+    """Fresh five-point session map. Never stack corrections or fit check targets."""
+    if len(groups)!=5 or any(len(g)<7 for g in groups):
+        raise ValueError("Нужно пять устойчивых фиксаций")
+    base = {k:v for k,v in model.items() if k not in ("edge_map","session_pose")}
+    points = np.array([np.median([estimate(base,x) for x in g],0) for g in groups])
+    center = points[0]
+    if not np.isfinite(points).all() or np.max(abs(center-.5))>.32:
+        raise ValueError("Слишком большой сдвиг центра. Проверьте камеру и профиль.")
+    gains = []
+    for sign in (-1,1):
+        pair = []
+        for axis in range(2):
+            targets = (np.asarray(EDGE_POINTS)[:,axis]-.5)*sign
+            reached = (points[targets>0,axis]-center[axis])*sign
+            if min(reached)<.12 or np.ptp(reached)>.28:
+                raise ValueError("Края распознаны ненадёжно. Предыдущий профиль сохранён.")
+            # Shrink toward unit gain, with a larger penalty on discordant corners.
+            span = np.mean(reached)
+            correction = (np.max(targets)-span)*span/(span**2+.018+np.ptp(reached)**2)
+            pair.append(float(np.clip(1+correction,.8,1.35)))
+        gains.append(pair)
+    pose = np.median(groups[0][:,4:10],0)
+    return dict(base,edge_map=[center.tolist(),*gains],session_pose=pose.tolist())
 
 
 ANCHORS = [(0.5,0.5),(.12,.16),(.88,.84),(.88,.16),(.12,.84)]

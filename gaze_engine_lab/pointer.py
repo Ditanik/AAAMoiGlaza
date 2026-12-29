@@ -30,6 +30,15 @@ class _WindowsPointer:
         self._key = user32.GetAsyncKeyState
         self._key.argtypes = [ctypes.c_int]
         self._key.restype = ctypes.c_short
+        self._mouse = user32.mouse_event
+        self._mouse.argtypes = [wintypes.DWORD] * 4 + [ctypes.c_size_t]
+        self._mouse.restype = None
+
+    def click(self):
+        if self.mouse_down() or self.stop_key(recent=True) or any(
+                self._key(k) & 0x8000 for k in (16, 17, 18, 91, 92)):
+            raise OSError("Ввод перехвачен пользователем")
+        self._mouse(0x0002 | 0x0004, 0, 0, 0, 0)
 
     def position(self):
         point = wintypes.POINT()
@@ -64,11 +73,12 @@ class Pointer:
     относительно rect=(x, y, w, h). start() возвращает True при успешном старте.
     """
 
-    def __init__(self, rect, *, backend=None):
+    def __init__(self, rect, *, backend=None, drive=None):
         self._x, self._y, self._w, self._h = map(index, rect)
         if self._w <= 0 or self._h <= 0:
             raise ValueError("Ширина и высота экрана должны быть положительными")
         self._backend = backend
+        self.drive = drive
         self.active = False
         self.reason = "Управление курсором выключено"
 
@@ -97,6 +107,15 @@ class Pointer:
             self.stop("Курсор находится за пределами выбранного экрана")
             return False
         self._expected = x, y
+        if self.drive:
+            self.drive.start(((x-self._x)/max(1,self._w-1), (y-self._y)/max(1,self._h-1)))
+            self._hold_radius = getattr(getattr(self.drive,"steer",None),"hold_radius",0)
+            if self._hold_radius:
+                # The arming gesture must still be a look at screen center.
+                self.drive.steer.hold_radius = 0
+            self._deadline = monotonic() + 60
+            self._neutral_since = None
+            self._armed = False
         self._target = None
         self._last_frame = self._last_prediction = self._last_move = self._last_tick = (
             monotonic()
@@ -163,6 +182,42 @@ class Pointer:
         if not isfinite(now) or now < self._last_tick:
             return
         self._last_tick = now
+        if self.drive:
+            if now >= self._deadline or now - self.drive.last_valid >= _STOP_AFTER:
+                self.stop("Проба завершена" if now >= self._deadline else "Взгляд потерян")
+                return
+            point = self.drive.tick(now)
+            self.reason = f"По направлению • {self.drive.status} • ещё {int(self._deadline-now)} с"
+            if not self._armed:
+                self.drive.take_click(now)
+                self.reason = "Смотрите в центр полсекунды, чтобы начать • Esc / F8 — стоп"
+                if self.drive.status != "Центр":
+                    self._neutral_since = None
+                elif self._neutral_since is None:
+                    self._neutral_since = now
+                elif now-self._neutral_since >= .5:
+                    self._armed = True
+                    self.drive.start(((position[0]-self._x)/max(1,self._w-1),
+                                      (position[1]-self._y)/max(1,self._h-1)))
+                    if self._hold_radius:
+                        self.drive.steer.hold_radius = self._hold_radius
+                return
+            self._target = (self._x + round(point[0]*(self._w-1)),
+                            self._y + round(point[1]*(self._h-1)))
+            lag = hypot(self._target[0]-position[0], self._target[1]-position[1])
+            if self.drive.take_click(now) and not self.drive.moving and self.drive.status == "Центр":
+                if (lag > 12 or self._backend.position()!=position or self._backend.mouse_down()
+                        or self._backend.stop_key(recent=True)):
+                    self.stop("Клик отменён: проверьте положение курсора и мышь")
+                    return
+                self._backend.click()
+                return
+            if not self.drive.moving or now - self._last_move < _MOVE_INTERVAL:
+                return
+            if lag > 100:
+                self.stop("Курсор отстал от указателя")
+                return
+            self._last_prediction = self.drive.last_valid
         if now - self._last_prediction >= _STOP_AFTER:
             self.stop("Прогноз взгляда потерян")
             return

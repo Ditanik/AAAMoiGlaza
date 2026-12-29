@@ -9,6 +9,16 @@ else:
 
 
 class GazeFilterTest(unittest.TestCase):
+    def test_short_moderate_burst_does_not_snap(self):
+        gaze = GazeFilter()
+        gaze.update(0, [.5,.5])
+        gaze.update(.1, [.56,.5])
+        point = gaze.update(.2, [.59,.5])
+        self.assertTrue(.52 < point[0] < .55)
+        for i in range(3, 15):
+            point = gaze.update(i/10, [.59,.5])
+        self.assertAlmostEqual(point[0], .59, places=2)
+
     def test_synthetic_fixation_reduces_rms_noise_across_frame_rates(self):
         center = np.array([0.45, 0.55])
         noise = np.random.default_rng(42).normal(0, 0.012, (300, 2))

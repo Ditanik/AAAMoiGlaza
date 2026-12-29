@@ -32,8 +32,9 @@ class _Axis:
         self.offset = 0.0
         self.pending = None
 
-    def update(self, t, offset, dt):
-        if abs(offset) <= self.release:
+    def update(self, t, offset, dt, gain=1.):
+        # Confirm jumps in the original camera units, even on a weak axis.
+        if abs(offset)*gain <= self.release:
             # Use the raw sample here; a smoothed return to center would coast.
             self.reset()
         elif self.offset and abs(offset - self.offset) <= self.jump:
@@ -43,7 +44,7 @@ class _Axis:
             # A large change pauses this axis until it repeats coherently.
             # Do not keep integrating the old direction while it is in doubt.
             self.offset = 0.0
-            if abs(offset) < self.enter:
+            if abs(offset)*gain < self.enter:
                 self.pending = None
             elif self.pending is None or abs(offset - self.pending[1]) > self.jump:
                 self.pending = t, offset
@@ -52,7 +53,7 @@ class _Axis:
                 self.pending = None
 
         # Low gain just outside center; near-full deflection traverses the screen.
-        amount = max(0.0, abs(self.offset) - self.release)
+        amount = max(0.0, abs(self.offset)*gain - self.release)
         throttle = min(1.0, amount / (self.full - self.release))
         return math.copysign(throttle ** 1.7, self.offset)
 
@@ -67,12 +68,16 @@ class Steering:
     in time. Returned arrays are snapshots.
     """
 
-    def __init__(self, screen, origin, start=(0.5, 0.5)):
+    def __init__(self, screen, origin, start=(0.5, 0.5), *, speed=1.0):
         width, height = _pair(screen, "screen")
         if min(width, height) <= 0:
             raise ValueError("screen dimensions must be positive")
-        self._scale = _MAX_SPEED * (min(width, height) / np.array([width, height]))
+        self._scale = speed * _MAX_SPEED * (min(width, height) / np.array([width, height]))
+        self._screen = np.array([width,height])
+        self.hold_radius = 0.
+        self._intent = None
         self._origin = _pair(origin, "origin")
+        self.vertical_gains = (1., 1.)
         self._position = np.clip(_pair(start, "start"), 0.0, 1.0)
         self._velocity = np.zeros(2)
         self._axes = (
@@ -96,12 +101,62 @@ class Steering:
         self._last_frame = self._time
         self._stop("Ожидание")
 
+    def tune_vertical(self, top, bottom, center=()):
+        """Calibrate each direction separately. Never reverse a noisy axis."""
+        gains = []
+        noise = np.abs(np.asarray(center,float)-self._origin[1])
+        limit = 1.9
+        if noise.size:
+            if not np.isfinite(noise).all():
+                return
+            # One outlier in a short center fixation must not shrink both axes.
+            # Noise limits amplification; only actual overshoot may reduce gain.
+            limit = float(np.clip(.08/max(np.percentile(noise,75),.001),1.,1.9))
+        for values, sign in ((top,-1),(bottom,1)):
+            delta = (np.asarray(values,float)-self._origin[1])*sign
+            gain = 1.
+            if delta.size >= 5 and np.isfinite(delta).all():
+                reach = np.median(delta)
+                mad = np.median(abs(delta-reach))
+                if reach >= max(.065, 3*mad):
+                    gain = float(np.clip(.28/reach,.8,limit))
+            gains.append(gain)
+        self.vertical_gains = tuple(gains)
+
     def _stop(self, state):
+        self._intent = None
         self._velocity.fill(0.0)
         self._last_valid = None
         for axis in self._axes:
             axis.reset()
         self.state = state
+
+    def _pursue(self,t,offsets,vertical):
+        """Brake on the first nearby sample, require sustained gaze to leave."""
+        xy = np.clip([.5+offsets[0],.5+offsets[1]*vertical],0.,1.)
+        delta = (xy-self._position)*self._screen
+        distance = np.linalg.norm(delta)
+        moving = self.state=="Движение"
+        self._velocity.fill(0.)
+        if distance <= self.hold_radius*(.4 if moving else 1.):
+            self._intent = None
+            self.state = "Центр"
+            return
+        if self._intent is None or np.dot(delta,self._intent[1]) < .65*distance:
+            self._intent = (t,delta/distance)
+            self.state = "Проверка"
+            return
+        if not moving and t-self._intent[0] < .09:
+            self.state = "Проверка"
+            return
+        self._intent = (self._intent[0],delta/distance)
+        # Slow down near the point. At maximum speed a stale sample cannot
+        # advance by more than 76% of the remaining distance.
+        speed = min(self._scale[0]*self._screen[0],4.*(distance-.22*self.hold_radius))
+        if not moving:
+            speed *= min(1.,(distance-self.hold_radius)/max(1.,.5*self.hold_radius))
+        self._velocity[:] = delta/distance * speed/self._screen
+        self.state = "Движение"
 
     def _limit_velocity(self):
         outward = ((self._position <= 0) & (self._velocity < 0)) | (
@@ -156,7 +211,12 @@ class Steering:
 
         dt = 0.0 if self._last_valid is None else t - self._last_valid
         self._last_valid = t
-        throttle = [axis.update(t, offset, dt) for axis, offset in zip(self._axes, offsets)]
+        vertical = self.vertical_gains[int(offsets[1] > 0)]
+        if self.hold_radius:
+            self._pursue(t,offsets,vertical)
+            return self.position
+        throttle = [self._axes[0].update(t, offsets[0], dt),
+                    self._axes[1].update(t, offsets[1], dt, vertical)]
         magnitude = math.hypot(*throttle)
         self._velocity[:] = self._scale * np.array(throttle) / max(1.0, magnitude)
         if magnitude:

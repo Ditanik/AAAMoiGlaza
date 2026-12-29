@@ -54,6 +54,22 @@ class FixationTests(unittest.TestCase):
             geometry = self.geometry + index % 2
             self.assertIsNone(self.fixation.push(0.625 + index / 8, geometry, [1, 2]))
 
+    def test_smooth_seat_shift_retains_original_training_vectors(self):
+        samples = []
+        for i in range(7):
+            g = self.geometry.copy()
+            g[7] = .45 + i*.006
+            samples.append(g)
+            captured = self.fixation.push(.625+i/8,g,g)
+        np.testing.assert_array_equal(captured,samples)
+
+    def test_shift_does_not_hide_unstable_iris(self):
+        for i in range(7):
+            g = self.geometry.copy()
+            g[7] = .45+i*.006
+            g[1] = .4+i*.01
+            self.assertIsNone(self.fixation.push(.625+i/8,g,g))
+
     def test_geometry_outlier_excludes_corresponding_features(self):
         for index in range(13):
             geometry = self.geometry + (index == 6)

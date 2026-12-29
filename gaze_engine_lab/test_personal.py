@@ -173,6 +173,35 @@ def validation_rows():
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_isolated_extreme_jump_blocks_pointer(self):
+        rows = validation_rows()
+        rows[2].update(pred=[.46,.22],hit=False)
+        allowed, diagnostics, _, _ = self.report(rows)
+        self.assertFalse(allowed)
+        self.assertIn("280 px",diagnostics)
+
+    def test_bad_shifted_pass_cannot_hide_behind_neutral_pass(self):
+        rows = validation_rows()
+        for r in rows:
+            r["seat"] = 0
+        shifted = deepcopy(rows)
+        for r in shifted:
+            r.update(trial=r["trial"]+9, seat=1, t=r["t"]+30)
+        for r in shifted[::3]:
+            r["pred"][0] += .06
+            r["hit"] = False
+        combined = rows + shifted
+        stage = SimpleNamespace(rows=combined,comparison={FILTERED:combined},
+                                profile={"model":{"controls":{}}})
+        meta = dict(screen=[1920,1080],protocol="test",expected_trials=18,
+                    captured=len(combined),pose_verified=True)
+        self.assertFalse(paired_reports(Mock(),meta,stage)[0])
+        for r in shifted:
+            r.update(pred=r["target"],hit=True)
+        self.assertTrue(paired_reports(Mock(),meta,stage)[0])
+        meta["pose_verified"] = False
+        self.assertFalse(paired_reports(Mock(),meta,stage)[0])
+
     def report(self, filtered, captured=54):
         rows = validation_rows()
         comparison = {MEDIA_PIPE: deepcopy(rows)}
@@ -249,6 +278,12 @@ class PersonalUITests(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
 
     def test_auto_check_uses_new_targets_and_records_paired_failure(self):
+        self.check_training(False)
+
+    def test_opt_in_learns_only_on_calibration_and_can_be_deleted(self):
+        self.check_training(True)
+
+    def check_training(self, learning):
         from . import __main__ as ui
         from . import stage as stage_module
 
@@ -273,6 +308,8 @@ class PersonalUITests(unittest.TestCase):
                 lab.timer.stop()
                 lab.engine.setCurrentText(PERSONAL)
                 lab.gf.setChecked(False)
+                self.assertFalse(lab.learning.isChecked())
+                lab.learning.setChecked(learning)
                 self.assertEqual(lab.mode.currentText(), ROUTE)
                 lab.worker = Mock()
                 self.addCleanup(setattr, lab, "worker", None)
@@ -303,6 +340,7 @@ class PersonalUITests(unittest.TestCase):
                 self.assertFalse(lab.cursor_button.isEnabled())
                 profile_path = lab.path()
                 profile_json = profile_path.read_bytes()
+                neural_json = lab.net_path().read_bytes() if learning else None
                 self.assertEqual(json.loads(profile_json), lab.profile)
 
                 lab.worker.capture.count_between.return_value = 6
@@ -334,11 +372,21 @@ class PersonalUITests(unittest.TestCase):
                     json.loads(path.read_text(encoding="utf-8"))
                     for path in (home / ".gaze-engine-lab").glob("run-*.json")
                 ]
-                self.assertEqual(len(saved_reports), 4)
+                names = {PERSONAL, FILTERED, MEDIA_PIPE, OPENVINO}
+                if learning:
+                    names.update(("Личная нейросеть","Мой взгляд + 25% сети"))
+                    self.assertEqual(lab.net.count,1)
+                    self.assertEqual(lab.net_path().read_bytes(),neural_json)
+                    with patch.object(ui.QMessageBox,"question",return_value=ui.QMessageBox.StandardButton.Yes):
+                        lab.delete_net()
+                    self.assertIsNone(lab.net)
+                    self.assertFalse(lab.learning.isChecked())
+                self.assertFalse(lab.net_path().exists())
+                self.assertEqual(len(saved_reports), len(names))
                 self.assertCountEqual(saved_reports, reports)
                 self.assertEqual(
                     {report["meta"]["engine"] for report in reports},
-                    {PERSONAL, FILTERED, MEDIA_PIPE, OPENVINO},
+                    names,
                 )
                 self.assertEqual(len({report["meta"]["paired_run"] for report in reports}), 1)
                 for report in reports:

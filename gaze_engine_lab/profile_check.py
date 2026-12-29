@@ -171,6 +171,15 @@ def _validate_expert(value, name, label):
 
 def _validate_personal(model, key, data):
     _only(model, "personal")
+    if "sessions" in model:
+        sessions = model["sessions"]
+        if not isinstance(sessions,list) or not 1<=len(sessions)<=5:
+            raise ValueError("Неверное число дополнительных калибровок")
+        for item in sessions:
+            if (not isinstance(item,dict) or item.get("with_gf")!=model.get("with_gf")
+                    or set(item)!={"personal","controls","with_gf"}):
+                raise ValueError("Несовместимая дополнительная калибровка")
+            _validate_personal(item,key,{})
     with_gf = model.get("with_gf")
     if not isinstance(with_gf, bool):
         raise ValueError("model.with_gf: ожидался логический признак")
@@ -201,12 +210,36 @@ def _validate_personal(model, key, data):
         _only_ridge(value, f"model.controls[{name}]")
         _validate_ridge(value, _CONTROL_DIMS[name], f"model.controls[{name}]")
 
+    from .seating import ROUTE
+    # A full 63-point fit can legitimately lack a correction: the person
+    # stayed comfortable or held-out locations did not benefit from it.
+    if "seating" in model and key.get("route") != ROUTE:
+        raise ValueError("Профиль не соответствует маршруту посадок")
+    if "seating" in model:
+        seat = model["seating"]
+        if not isinstance(seat, dict):
+            raise ValueError("Нет параметров посадки")
+        for field in ("origin", "neutral", "left", "radius", "scale", "weights"):
+            shape = (6, 2) if field == "weights" else (6,)
+            a = _expect(_array(seat.get(field), field), shape, field)
+            if ((field == "scale" and min(a) < .005) or
+                    (field == "radius" and (min(a) < 0 or max(a) <= 0)) or
+                    (field in ("origin", "neutral", "left") and a[5] <= 0)):
+                raise ValueError("Неверные параметры посадки")
+        if np.any((np.asarray(seat["radius"]) == 0) & np.any(np.asarray(seat["weights"]) != 0,axis=1)):
+            raise ValueError("Поправка по неизмеренной оси")
     if "alignment" in model:
         _expect(
             _array(model["alignment"], "model.alignment"),
             (3, 2),
             "model.alignment",
         )
+    if "edge_map" in model or "session_pose" in model:
+        edge = _expect(_array(model.get("edge_map"),"edge_map"),(3,2),"edge_map")
+        pose = _expect(_array(model.get("session_pose"),"session_pose"),(6,),"session_pose")
+        if (pose[-1]<=0 or np.max(abs(edge[0]-.5))>.32 or
+                np.min(edge[1:])<.8 or np.max(edge[1:])>1.35):
+            raise ValueError("Недостоверная поправка краёв или посадки")
     if "head" in model:
         head = model["head"]
         if not isinstance(head, dict):

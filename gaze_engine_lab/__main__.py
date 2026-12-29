@@ -22,6 +22,8 @@ from PyQt6.QtWidgets import (
     QHBoxLayout,
     QTabWidget,
     QFormLayout,
+    QScrollArea,
+    QSizePolicy,
     QMessageBox,
 )
 
@@ -30,6 +32,7 @@ from .runtime import BASE, OV, GF, Worker
 from .stage import Stage, SCENARIOS, MODES, LIVE, CAL
 from .calibration import train, fit_paths, predict
 from .personal import PERSONAL, fit_personal,TRAIN
+from . import seating, transfer
 from .evidence import paired_reports, zoom_reports
 from .head import HEAD, FULL, HEAD_TEST, TARGETS, compensated, verify,mismatch
 from .precision import ZOOM_TASK, RELATIVE
@@ -39,6 +42,7 @@ from .fixfilter import GazeFilter
 from .history import History
 
 PILOT="Указатель по направлению"
+PRACTICE="Свободное управление"
 
 def combo(items):
     widget = QComboBox()
@@ -89,10 +93,16 @@ class Lab(QWidget):
         self.worker = self.stage = self.latest = None
         self.profile = None
         self.pointer = None
-        self.setWindowTitle("AAAMoiGlaza  /  Мой взгляд • управление по направлению")
-        self.resize(1060, 690)
+        self.setWindowTitle("АААМоиГлаза  /  Калибровка и игры")
+        self.resize(1080, 710)
         main = QVBoxLayout(self)
+        main.setContentsMargins(18,14,18,16)
+        main.setSpacing(10)
         top = QHBoxLayout()
+        title = QLabel("Мой взгляд")
+        title.setObjectName("title")
+        top.addWidget(title)
+        top.addStretch()
         self.camera = QSpinBox()
         self.camera.setRange(0, 20)
         self.camera.setPrefix("Камера № ")
@@ -113,6 +123,7 @@ class Lab(QWidget):
         self.engine = combo(self.descriptions.keys())
         self.device = combo(["CPU"])
         self.toggle = button("Включить камеру", self.switch)
+        self.toggle.setObjectName("primary")
         self.hd = QCheckBox("HD")
         self.gf = QCheckBox("GazeFollower 1 · только исследования")
         from importlib.util import find_spec
@@ -125,25 +136,33 @@ class Lab(QWidget):
         options.addWidget(self.gf)
         self.cursor_button = button("Курсор Windows • после проверки",self.cursor)
         self.cursor_button.setEnabled(False)
-        options.addWidget(self.cursor_button)
-        main.addLayout(options)
+        advanced = QWidget()
+        advanced_form = QFormLayout(advanced)
+        advanced_form.addRow(options)
         self.description = QLabel()
         self.description.setWordWrap(True)
-        main.addWidget(self.description)
+        advanced_form.addRow(self.description)
         self.status = QLabel(
             "Выберите движок и включите камеру. Обработка локальная, без записи видео."
         )
         self.status.setWordWrap(True)
         self.status.setTextFormat(Qt.TextFormat.PlainText)
+        self.status.setObjectName("status")
         main.addWidget(self.status)
         self.tabs = QTabWidget()
-        main.addWidget(self.tabs)
+        viewport = QScrollArea()
+        viewport.setWidgetResizable(True)
+        viewport.setWidget(self.tabs)
+        main.addWidget(viewport,1)
         setup = QWidget()
-        self.tabs.addTab(setup, "Камера и калибровка")
+        self.tabs.addTab(setup, "Калибровка")
         row = QHBoxLayout(setup)
+        row.setSpacing(20)
         left = QVBoxLayout()
         row.addLayout(left, 1)
-        self.image = QLabel("Предпросмотр")
+        self.image = QLabel("Включите камеру для калибровки\n\nИгры с мышью доступны сразу")
+        self.image.setObjectName("preview")
+        self.image.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Expanding)
         self.image.setAlignment(Qt.AlignmentFlag.AlignCenter)
         left.addWidget(self.image, 1)
         eyes = QHBoxLayout()
@@ -152,7 +171,7 @@ class Lab(QWidget):
             label.setAlignment(Qt.AlignmentFlag.AlignCenter)
             eyes.addWidget(label)
         left.addLayout(eyes)
-        self.stats = QLabel()
+        self.stats = QLabel("Кадры обрабатываются на этом компьютере.\nПрограмма не записывает видео.")
         self.stats.setMinimumHeight(98)
         left.addWidget(self.stats)
         form = QFormLayout()
@@ -161,24 +180,56 @@ class Lab(QWidget):
         self.mode = combo(MODES[:4])
         self.saved = QLabel()
         self.saved.setWordWrap(True)
-        form.addRow("Протокол", self.protocol)
+        advanced_form.addRow("Протокол", self.protocol)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        form.setVerticalSpacing(10)
+        guide = QLabel("1   Настройте взгляд")
+        guide.setObjectName("heading")
+        form.addRow(guide)
         form.addRow("Маршрут", self.mode)
-        self.calibrate = button("Начать калибровку", lambda: self.begin(CAL))
+        self.stimulus = combo(["Точка", "Прыгающий шарик", "Шарик и блоки • автоплатформа"])
+        self.stimulus.setToolTip("Смотрите на шарик. Данные собираются только после остановки.")
+        form.addRow("Мишень",self.stimulus)
+        self.stimulus_label = form.labelForField(self.stimulus)
+        self.route_tip = QLabel()
+        self.route_tip.setWordWrap(True)
+        form.addRow(self.route_tip)
+        self.calibrate = button("Начать калибровку", self.new_calibration)
+        self.calibrate.setObjectName("primary")
         form.addRow(self.calibrate)
+        self.add_pose = button("Дополнить профиль • ещё одна посадка",self.append_pose)
+        form.addRow(self.add_pose)
+        self.pose_info = QLabel()
+        self.pose_info.setWordWrap(True)
+        form.addRow(self.pose_info)
+        self.rollback = button("Вернуть предыдущую калибровку",self.restore_previous)
+        form.addRow(self.rollback)
+        self.ai_check = button("Уточнить края и посадку • 5 точек",self.refine)
+        form.addRow(self.ai_check)
+        self.undo_edges = button("Сбросить уточнение",self.load)
+        form.addRow(self.undo_edges)
+        self.undo_edges.hide()
         self.realign = button("Повторная привязка • прежняя посадка",lambda:self.begin(HEAD))
         self.full_head = button("24 фиксации • с поворотами и ×5",lambda:self.begin(FULL))
-        self.relative = button("От центра к цели • 40 секунд",lambda:self.begin(RELATIVE))
+        self.relative = button("От центра к цели • проверка с поправкой центра",lambda:self.begin(RELATIVE))
         self.pilot_button=button("Указатель по направлению • 6 целей",lambda:self.begin(PILOT))
-        left.addWidget(self.relative)
-        left.addWidget(self.pilot_button)
-        form.addRow(self.full_head)
-        form.addRow(self.realign)
+        form.addRow(self.relative)
+        advanced_form.addRow(self.full_head)
+        advanced_form.addRow(self.realign)
         form.addRow(self.saved)
-        self.smooth = QCheckBox("Показывать также сглаженную точку")
+        guide = QLabel("2   Проверьте результат")
+        guide.setObjectName("heading")
+        form.addRow(guide)
+        form.addRow(button("Проверить на новых целях",lambda:self.begin(SCENARIOS[0])))
+        self.smooth = QCheckBox("Сглаживание")
         self.smooth.setChecked(True)
-        form.addRow(self.smooth)
+        self.show_raw = QCheckBox("Также исходная точка")
+        form.addRow(self.smooth,self.show_raw)
         form.addRow(button(LIVE, lambda: self.begin(LIVE)))
-        form.addRow(QLabel("Для см и градусов заполните все три поля:"))
+        self.center_live = button("Уточнить центр и открыть живой просмотр",self.center_preview)
+        form.addRow(self.center_live)
+        form.addRow(self.cursor_button)
+        advanced_form.addRow(QLabel("Для см и градусов заполните все три поля:"))
         self.physical = []
         for name in ("Ширина экрана", "Высота экрана", "До глаз"):
             field = QDoubleSpinBox()
@@ -186,14 +237,91 @@ class Lab(QWidget):
             field.setSuffix(" см")
             field.setSpecialValueText("не задано")
             self.physical.append(field)
-            form.addRow(name, field)
+            advanced_form.addRow(name, field)
         self.scenario = combo(SCENARIOS)
-        form.addRow("Опыт", self.scenario)
-        form.addRow(button("Запустить измерение", lambda: self.begin(self.scenario.currentText())))
-        form.addRow(QLabel("Esc — выход из опыта. Пробел — повтор при обучении."))
+        advanced_form.addRow("Опыт", self.scenario)
+        advanced_form.addRow(button("Запустить измерение", lambda: self.begin(self.scenario.currentText())))
+        self.games = QWidget()
+        games = QVBoxLayout(self.games)
+        games.setContentsMargins(28,24,28,24)
+        games.setSpacing(14)
+        heading = QLabel("Игры на весь экран")
+        heading.setObjectName("heading")
+        games.addWidget(heading)
+        self.game_key = None
+        self.game_input = combo(["Мышь • без камеры", "Взгляд • без обучения",
+                                 "Калибровка по мячу • дообучить личную нейросеть"])
+        games.addWidget(self.game_input)
+        self.ball = button("Прыгающий шарик",lambda:self.play(False))
+        self.blocks = button("Разбейте блоки",lambda:self.play(True))
+        for action, text in ((self.ball,"Следите за мячом, пока он отскакивает от краёв. Держите указатель рядом с ним."),
+                             (self.blocks,"В обычной игре управляйте платформой. При калибровке следите только за мячом.")):
+            action.setObjectName("primary")
+            games.addWidget(action)
+            games.addWidget(QLabel(text))
+        self.game_summary = QLabel("После выхода здесь появится результат игры.")
+        self.game_summary.setWordWrap(True)
+        self.game_summary.setTextFormat(Qt.TextFormat.PlainText)
+        self.game_summary.setObjectName("status")
+        games.addWidget(self.game_summary)
+        games.addStretch()
+        note = QLabel("Для обучения выберите «Калибровка по мячу» и следите за ним. Платформа двигается сама. "
+                      "Esc — закончить и решить, использовать ли примеры. Другие режимы не обучают сеть.")
+        note.setWordWrap(True)
+        games.addWidget(note)
+        self.tabs.addTab(self.games,"Игры")
         self.history = History()
-        self.tabs.addTab(self.history, "Исследования и экспорт")
+        self.controls = QWidget()
+        controls = QFormLayout(self.controls)
+        self.tabs.addTab(self.controls, "Управление и обучение")
+        controls.addRow(self.pilot_button)
+        self.speed = QSpinBox()
+        self.speed.setRange(20,100)
+        self.speed.setValue(50)
+        self.speed.setSuffix(" %")
+        self.gesture = combo(["Выключена", "Долгое моргание • от 0,5 с", "Долгое моргание • от 0,8 с"])
+        controls.addRow("Скорость указателя",self.speed)
+        self.hold_radius = QSpinBox()
+        self.hold_radius.setRange(0,200)
+        self.hold_radius.setSingleStep(10)
+        self.hold_radius.setValue(90)
+        self.hold_radius.setSuffix(" px")
+        self.hold_radius.setSpecialValueText("Выкл. • остановка в центре экрана")
+        controls.addRow("Зона у курсора",self.hold_radius)
+        self.tune_y = QCheckBox("Настроить вверх и вниз после центра • 2 точки, Enter — пропустить")
+        self.tune_y.setChecked(True)
+        controls.addRow(self.tune_y)
+        controls.addRow("ЛКМ",self.gesture)
+        controls.addRow(button("Свободное управление • начать в тренажёре", lambda:self.begin(PRACTICE)))
+        controls.addRow(QLabel("Смотрите на цель, затем на курсор для остановки. Зона 0 — старый режим.\n"
+            "Для ЛКМ остановитесь на полсекунды, закройте оба глаза и откройте их.\n"
+            "После 4 целей: F6 → подтверждение → 60 секунд в Windows. Esc, F8 или мышь — стоп."))
+        self.learning = QCheckBox("Дообучать личную нейросеть при калибровке до выхода из программы")
+        self.use_net = QCheckBox("Добавить 25% прогноза нейросети в свободном управлении")
+        self.net = None
+        self.net_info = QLabel()
+        self.net_info.setWordWrap(True)
+        controls.addRow(self.learning)
+        controls.addRow(QLabel("Локально сохраняются веса, числовые признаки фиксаций и координаты целей.\n"
+                               "Проверка показывает точность отдельно. Снимки не записываются."))
+        controls.addRow(self.use_net)
+        controls.addRow(self.net_info)
+        controls.addRow(button("Удалить личную сеть и данные обучения для этих настроек", self.delete_net))
+        self.transfer_button = button("Опыт • общая сеть MPIIFaceGaze",self.quick_check)
+        advanced_form.addRow(self.transfer_button)
+        installed = (HOME/transfer.FILENAME).is_file()
+        info = ("MPIIFaceGaze установлена. Пять точек для настройки и девять для проверки.\n"
+                "Эксперимент не меняет профиль и не управляет курсором." if installed else
+                "Общая сеть не установлена. Как получить веса: PRETRAIN.md.")
+        self.transfer_button.setEnabled(installed)
+        self.transfer_button.setToolTip(info+"\nТолько для некоммерческих исследований.")
+        self.ai_check.setToolTip("Для существующего профиля. Поправка действует до смены профиля или выхода.")
+        self.learning.toggled.connect(self.refresh_net)
+        self.use_net.toggled.connect(self.disarm)
+        self.tabs.addTab(advanced, "Настройки и опыты")
+        self.tabs.addTab(self.history, "История")
         self.engine.currentIndexChanged.connect(self.configure)
+        self.mode.currentTextChanged.connect(self.route_changed)
         for control in (self.protocol, self.mode, self.device):
             control.currentIndexChanged.connect(self.load)
         self.camera.valueChanged.connect(self.load)
@@ -204,17 +332,31 @@ class Lab(QWidget):
         self.timer.timeout.connect(self.poll)
         self.timer.start(16)
 
+    def route_changed(self, route):
+        long_route = route == seating.ROUTE
+        self.realign.setEnabled(not long_route)
+        self.route_tip.setText(
+            "7 раундов по 9 точек. Двигайтесь как удобно. Смена позы по желанию. P — пауза." if long_route else
+            "Следите за мишенью без поворотов головы. Сбор идёт в движении." if route == MODES[3] else
+            "Смотрите в центр остановившейся мишени. Между точками можно двигаться. Пробел — повтор.")
+        self.calibrate.setText("Новая калибровка • 7 положений" if long_route else
+                               "Новая калибровка • заменить профиль" if self.engine.currentText()==PERSONAL
+                               else "Начать калибровку")
+
     def configure(self):
         name = self.engine.currentText()
         personal = name==PERSONAL
-        for w in (self.hd,self.gf,self.cursor_button,self.realign,self.full_head,self.relative,self.pilot_button):
+        self.ai_check.setVisible(personal)
+        self.transfer_button.setVisible(personal)
+        self.tabs.setTabVisible(self.tabs.indexOf(self.controls),personal)
+        for w in (self.hd,self.gf,self.cursor_button,self.realign,self.full_head,self.relative,self.center_live,self.pilot_button,self.stimulus,self.stimulus_label):
             w.setVisible(personal)
         self.scenario.clear()
         self.scenario.addItems(SCENARIOS+([RELATIVE,HEAD_TEST,ZOOM_TASK] if personal else []))
         self.hd.setChecked(personal)
         self.mode.clear()
-        self.mode.addItems([MODES[4],*MODES[:3]] if personal else MODES[:4])
-        self.calibrate.setText("Калибровка + проверка  •  около минуты" if personal else "Начать калибровку")
+        self.mode.addItems([MODES[4],*MODES[:3],MODES[5]] if personal else MODES[:4])
+        self.route_changed(self.mode.currentText())
         self.description.setText(self.descriptions[name])
         self.device.clear()
         self.device.addItem("CPU")
@@ -272,10 +414,54 @@ class Lab(QWidget):
         digest = sha256(json.dumps(self.key(), sort_keys=True).encode()).hexdigest()
         return HOME / f"profile-{digest}.json"
 
+    def center_preview(self):
+        if self.stage:
+            return
+        self.begin(LIVE)
+        if self.stage:
+            from .calibration import Fixation
+            self.stage.live_fix = Fixation(monotonic())
+
+    def new_calibration(self):
+        if self.stage:
+            return
+        if self.engine.currentText()==PERSONAL and self.path().exists():
+            if QMessageBox.question(self,"Новая калибровка",
+                    "После сбора заменить весь профиль этого маршрута? Чтобы сохранить посадки, "
+                    "выберите «Нет», затем «Дополнить профиль». Личная сеть хранится отдельно.",
+                    QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:
+                return
+        self.begin(CAL)
+
+    def append_pose(self):
+        if self.stage or not self.add_pose.isEnabled():
+            return
+        self.begin(CAL,append=True)
+
+    def restore_previous(self):
+        if self.stage:
+            return
+        if QMessageBox.question(self,"Вернуть профиль","Поменять текущий профиль с предыдущим? "
+                "Личная сеть не изменится.",QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)==QMessageBox.StandardButton.Yes:
+            try:
+                self.save_profile(json.loads(self.path().with_suffix(".previous.json").read_bytes()))
+            except (OSError,ValueError,TypeError,KeyError) as error:
+                QMessageBox.warning(self,"Профиль",str(error))
+
     def load(self):
         self.disarm()
+        self.undo_edges.hide()
+        self.refresh_net()
         self.cursor_button.setEnabled(False)
         self.profile = None
+        personal = self.engine.currentText()==PERSONAL
+        self.add_pose.setVisible(personal and self.mode.currentText()!=seating.ROUTE)
+        self.add_pose.setEnabled(False)
+        self.pose_info.setVisible(personal)
+        self.pose_info.clear()
+        self.rollback.setVisible(personal and self.path().with_suffix(".previous.json").exists())
         try:
             path = self.path()
             if path.exists():
@@ -283,6 +469,13 @@ class Lab(QWidget):
                 from .profile_check import validate
                 validate(data,self.key())
                 self.profile = data
+                if personal:
+                    count = 1+len(data["model"].get("sessions",[]))
+                    self.add_pose.setEnabled(self.mode.currentText()!=seating.ROUTE)
+                    self.pose_info.setText("В длинном маршруте меняйте посадку между раундами."
+                        if self.mode.currentText()==seating.ROUTE else
+                        f"Серий: {count}. Добавьте по одной ближе к экрану и откинувшись. "
+                        "Используются первая и пять последних серий.")
         except (OSError, ValueError, TypeError, KeyError):
             self.saved.setText("Ошибка профиля. Повторите калибровку.")
             return
@@ -292,11 +485,94 @@ class Lab(QWidget):
             else "Для выбранных настроек нужна калибровка."
         )
 
+    def net_path(self):
+        return self.path().with_suffix(".neural.json")
+
+    def restore_setup(self):
+        """Only camera and appearance preferences; never enable input or training."""
+        self.engine.setCurrentText(PERSONAL)
+        try:
+            data = json.loads((HOME/"last-setup.json").read_text(encoding="utf-8"))
+            if not isinstance(data,dict):
+                return
+            if not isinstance(data.get("engine"),str) or self.engine.findText(data["engine"])<0:
+                return
+            for field in ("engine","device","protocol","mode","stimulus"):
+                chooser = getattr(self,field)
+                value = data.get(field)
+                if isinstance(value,str) and chooser.findText(value)>=0:
+                    chooser.setCurrentText(value)
+            if type(data.get("camera")) is int and 0<=data["camera"]<=20:
+                self.camera.setValue(data["camera"])
+            if self.engine.currentText()==PERSONAL:
+                if type(data.get("hd")) is bool:
+                    self.hd.setChecked(data["hd"])
+                if data.get("gf") is False:
+                    self.gf.setChecked(False)
+        except (OSError,ValueError):
+            pass
+
+    def remember_setup(self):
+        data = {field:getattr(self,field).currentText()
+                for field in ("engine","device","protocol","mode","stimulus")}
+        data.update(camera=self.camera.value(),gf=self.gf.isChecked(),hd=self.hd.isChecked())
+        try:
+            HOME.mkdir(exist_ok=True,parents=True)
+            path = HOME/"last-setup.json"
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data),encoding="utf-8")
+            tmp.replace(path)
+        except OSError:
+            pass
+
+    def refresh_net(self):
+        self.disarm()
+        path = self.net_path()
+        keep = self.use_net.isChecked() and path == getattr(self,"loaded_net_path",None)
+        self.loaded_net_path = path
+        self.net = None
+        self.use_net.setChecked(False)
+        self.use_net.setEnabled(False)
+        if self.engine.currentText()!=PERSONAL:
+            return
+        try:
+            from .neural import load
+            self.net = load(path)
+            self.use_net.setEnabled(self.net is not None)
+            self.use_net.setChecked(keep and self.net is not None)
+            self.net_info.setText(f"Личная сеть • серий на этом экране с этими настройками: {self.net.count if self.net else 0}. "
+                + ("При калибровке сеть обучается." if self.learning.isChecked() else "При обычной калибровке сеть не обучается."))
+        except (OSError,ValueError,TypeError,KeyError) as e:
+            self.net_info.setText(f"Нейросеть недоступна: {e}")
+
+    def train_net(self, groups, targets):
+        if not self.learning.isChecked():
+            return
+        try:
+            from .neural import learn
+            learn(self.net_path(),groups,targets)
+            self.refresh_net()
+        except Exception as e:
+            self.net_info.setText(f"Не удалось дообучить нейросеть: {e}")
+
+    def delete_net(self):
+        self.disarm()
+        path = self.net_path()
+        if QMessageBox.question(self,"Удаление","Удалить веса и обучающие фиксации для этих настроек?",
+                QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)==QMessageBox.StandardButton.Yes:
+            try:
+                path.unlink(missing_ok=True)
+                self.learning.setChecked(False)
+                self.refresh_net()
+            except OSError as e:
+                self.net_info.setText(str(e))
+
     def switch(self):
         self.disarm()
         self.cursor_button.setEnabled(False)
         if self.worker:
-            self.worker.done.set()
+            self.worker.request_stop()
             self.toggle.setEnabled(False)
             self.status.setText("Освобождаем камеру…")
             return
@@ -305,16 +581,157 @@ class Lab(QWidget):
             self.gf.isChecked(),self.hd.isChecked()
         )
         self.worker.start()
-        self.status.setText("Загрузка модели и подключение камеры…")
+        self.status.setText("Подготовка камеры… При первом запуске загрузятся модели распознавания.")
         self.toggle.setText("Остановить / сменить движок")
         for w in (self.camera, self.engine, self.device,self.gf,self.hd):
             w.setEnabled(False)
 
+    def refine(self):
+        if self.stage or self.engine.currentText()!=PERSONAL:
+            return
+        if not self.profile or self.profile["key"]!=self.key():
+            self.load()
+        if not self.profile:
+            QMessageBox.information(self,"Уточнение","Сначала создайте профиль для этого экрана.")
+            return
+        if not self.worker or not self.latest or monotonic()-self.latest.t>.5 or self.latest.features is None:
+            QMessageBox.information(self,"Камера","Включите камеру и проверьте видимость глаз.")
+            return
+        from .personal import EDGE_POINTS
+        self.disarm()
+        self.cursor_button.setEnabled(False)
+        self.stage = Stage(self,CAL,0,self.profile,self.smooth.isChecked())
+        self.stage.targets = EDGE_POINTS
+        self.stage.refining = True
+        self.stage.setScreen(self.screen())
+        self.stage.setGeometry(self.screen().geometry())
+        self.stage.showFullScreen()
+
+    def quick_check(self):
+        if self.stage or self.engine.currentText()!=PERSONAL:
+            return
+        if (not self.worker or not self.latest or monotonic()-self.latest.t>.5
+                or self.latest.features is None):
+            QMessageBox.information(self,"Камера","Включите камеру и проверьте видимость глаз.")
+            return
+        try:
+            network = transfer.load(HOME/transfer.FILENAME)
+        except (OSError,ValueError,TypeError) as error:
+            QMessageBox.warning(self,"Общая сеть",str(error))
+            return
+        self.disarm()
+        self.cursor_button.setEnabled(False)
+        from .personal import ANCHORS
+        self.stage = Stage(self,CAL,0,None,self.smooth.isChecked())
+        self.stage.targets = ANCHORS
+        self.stage.public_base = network
+        self.stage.setScreen(self.screen())
+        self.stage.setGeometry(self.screen().geometry())
+        self.stage.showFullScreen()
+
+    def game_result(self,text):
+        self.game_summary.setText(text)
+
+    def review_game(self,samples):
+        if (getattr(self,"closing",False) or self.game_input.currentIndex()!=2
+                or self.game_key!=self.key() or not self.profile
+                or self.profile["key"]!=self.game_key):
+            return
+        from .game_fit import prepare
+        from .neural import learn
+        try:
+            groups,targets = prepare(samples,self.profile["model"])
+            answer = QMessageBox.question(self,"Сохранить обучение?",
+                f"Пригодных областей: {len(groups)}. Считаем, что вы следили за мячом. "
+                "Если часто отвлекались, выберите «Нет» — примеры будут удалены. "
+                "Дообучить личную сеть на этом устройстве?",
+                QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)
+            if answer!=QMessageBox.StandardButton.Yes or self.game_key!=self.key():
+                self.game_summary.setText(self.game_summary.text()+"\nПримеры отклонены.")
+                return
+            count = learn(self.net_path(),groups,targets)
+            self.use_net.setChecked(False)
+            self.refresh_net()
+            message = (f"Личная сеть обучена • серий: {count}. Сравните её с основным профилем "
+                       "через «Проверить на новых целях». Подмешивание отключено.")
+        except (ValueError,ArithmeticError,OSError,TypeError,KeyError,np.linalg.LinAlgError) as error:
+            message = f"Сеть не обновлена: {error}"
+        self.game_summary.setText(self.game_summary.text()+"\n"+message)
+        QMessageBox.information(self,"Калибровка по мячу",message)
+
+    def play(self, blocks):
+        if self.stage:
+            return
+        self.disarm()
+        mouse = self.game_input.currentIndex()==0
+        training = self.game_input.currentIndex()==2
+        if not mouse:
+            if self.engine.currentText()!=PERSONAL:
+                QMessageBox.information(self,"Игры","Выберите движок «Мой взгляд».")
+                return
+            if not self.profile or self.profile.get("key") != self.key():
+                self.load()
+            if not self.profile:
+                QMessageBox.information(self,"Игры","Выберите маршрут с сохранённым профилем или пройдите калибровку.")
+                return
+            if (not self.worker or self.worker.error or not self.worker.is_alive()
+                    or not self.latest or monotonic()-self.latest.t>.5
+                    or self.latest.features is None):
+                QMessageBox.information(self,"Игры","Включите камеру и проверьте, что видны оба глаза.")
+                return
+            warning = mismatch(self.profile["model"],self.latest.features)
+            if warning:
+                QMessageBox.information(self,"Положение головы",warning)
+                return
+        if training:
+            self.game_key = self.key()
+            if QMessageBox.question(self,"Калибровка по мячу",
+                    "Смотрите на мяч всю игру: его положение считается точкой вашего взгляда. "
+                    "Платформа автоматическая. Играйте около минуты, затем нажмите Esc. "
+                    "До подтверждения примеры остаются в памяти. Обучается только личная нейросеть. Начать?",
+                    QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes or self.game_key!=self.key():
+                return
+        from .arcade import Arcade
+        self.stage = Arcade(self,None if mouse else self.profile,blocks,mouse)
+        self.stage.training = training
+        self.stage.setScreen(self.screen())
+        self.stage.setGeometry(self.screen().geometry())
+        self.stage.showFullScreen()
+
     def disarm(self):
         if self.pointer:
+            if self.pointer.drive:
+                self.cursor_button.setEnabled(False)
             self.pointer.stop()
             self.pointer = None
-        self.cursor_button.setText("Курсор Windows • без кликов")
+        self.cursor_button.setText("Прямое наведение Windows • без кликов")
+
+    def trial(self,drive):
+        self.disarm()
+        worker = self.worker
+        settings = self.key()
+        if sys.platform!="win32" or self.screen()!=QApplication.primaryScreen():
+            QMessageBox.information(self,"Курсор","Нужен основной экран Windows.")
+            return
+        mode = "С РЕАЛЬНЫМИ КЛИКАМИ ЛКМ при долгом моргании" if drive.duration else "без кликов"
+        brake = "на курсор" if drive.steer.hold_radius else "в центр"
+        answer = QMessageBox.question(self,"Проба на 60 секунд",
+            f"Включить курсор Windows {mode}?\nЭто эксперимент. Возможны ошибки. "
+            f"Для запуска смотрите в центр полсекунды. Для остановки смотрите {brake}. F8, Esc или мышь — выход.",
+            QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)
+        if (answer!=QMessageBox.StandardButton.Yes or not worker or worker is not self.worker
+                or worker.done.is_set() or self.stage or self.key()!=settings or not self.profile
+                or self.profile["key"]!=settings or self.screen()!=QApplication.primaryScreen()):
+            return
+        self.pointer = Pointer((0,0,*settings["screen"]),drive=drive)
+        self.tabs.setCurrentIndex(0)
+        if not self.pointer.start():
+            self.saved.setText(self.pointer.reason)
+            self.disarm()
+        else:
+            self.cursor_button.setText("Остановить • Esc / F8")
+            self.cursor_button.setEnabled(True)
 
     def cursor(self):
         if self.pointer:
@@ -347,7 +764,7 @@ class Lab(QWidget):
             if worker.error or not worker.is_alive():
                 self.disarm()
                 self.cursor_button.setEnabled(False)
-                if self.stage:
+                if self.stage and not getattr(self.stage,"mouse",False):
                     self.stage.close()
                 self.status.setText(worker.error or "Камера остановлена")
                 if not worker.is_alive():
@@ -355,8 +772,9 @@ class Lab(QWidget):
                     for w in (self.camera, self.engine, self.device, self.toggle,self.hd,self.gf):
                         w.setEnabled(True)
                     self.toggle.setText("Включить камеру")
-                    for label in (self.stats, self.image, *self.eyes):
+                    for label in (self.stats, *self.eyes):
                         label.clear()
+                    self.image.setText("Камера выключена")
                 return
             for _ in range(4):
                 try:
@@ -367,7 +785,9 @@ class Lab(QWidget):
                 if self.stage:
                     self.stage.consume(s)
                 elif not worker.done.is_set():
-                    if self.pointer:
+                    if self.pointer and self.pointer.drive:
+                        self.pointer.drive.consume(s)
+                    elif self.pointer:
                         valid = s.features is not None and not mismatch(self.profile["model"],s.obs.features)
                         xy = predict(self.profile["model"],s.features) if valid else None
                         self.pointer.update(s.t,self.cursor_filter.update(s.t,xy))
@@ -388,7 +808,7 @@ class Lab(QWidget):
             if self.stage:
                 self.stage.close()
             self.status.setText(f"Ошибка опыта: {e}")
-            worker.done.set()
+            worker.request_stop()
             worker.error = self.status.text()
 
     def show_sample(self, s):
@@ -430,16 +850,23 @@ class Lab(QWidget):
             if self.profile and s.features is not None:
                 warning = mismatch(self.profile["model"],s.obs.features)
                 if warning:
-                    self.status.setText(warning+" Или начните заново: «24 фиксации».")
+                    self.status.setText(warning+" При необходимости повторите калибровку.")
 
-    def begin(self, task):
+    def begin(self, task, append=False):
         if self.stage:
+            return
+        if task == HEAD and self.mode.currentText() == seating.ROUTE:
             return
         if task==FULL:
             self.mode.setCurrentIndex(0)
-        if self.engine.currentText()!=PERSONAL or task==CAL or not self.profile or self.key()!=self.profile.get("key"):
+        if (self.engine.currentText()!=PERSONAL or task==CAL or not self.profile
+                or self.key()!=self.profile.get("key")
+                or task==HEAD and "edge_map" in self.profile["model"]):
             self.load()
         self.disarm()
+        if append and (not self.profile or not self.add_pose.isEnabled()):
+            QMessageBox.information(self,"Профиль","Не удалось загрузить исходный профиль. Добавление отменено.")
+            return
         if task in (SCENARIOS[0],HEAD,FULL,HEAD_TEST):
             self.cursor_button.setEnabled(False)
         if (
@@ -460,14 +887,23 @@ class Lab(QWidget):
                 self, "Профиль", "Сначала выполните калибровку для этих настроек."
             )
             return
-        if task in (HEAD,LIVE,ZOOM_TASK) and self.engine.currentText()==PERSONAL:
-            warning=mismatch(self.profile["model"],self.latest.obs.features)
+        if task in (HEAD,ZOOM_TASK,PRACTICE) and self.engine.currentText()==PERSONAL:
+            from .head import direction_mismatch
+            check_pose = direction_mismatch if task==PRACTICE else mismatch
+            warning=check_pose(self.profile["model"],self.latest.obs.features)
             if warning:
-                QMessageBox.information(self,"Сменилось положение",warning+"\nДля новой посадки выберите «24 фиксации».")
+                QMessageBox.information(self,"Сменилось положение",warning)
                 return
-        if task==PILOT:
+        if task in (PILOT,PRACTICE):
             from .pilot import Pilot
-            self.stage=Pilot(self,self.profile)
+            if task==PRACTICE:
+                from .directional import Practice
+                profile = self.profile
+                if self.net and self.use_net.isChecked():
+                    profile = dict(profile,model=dict(profile["model"],_net=self.net))
+                self.stage=Practice(self,profile,self.speed.value()/100,(0,.5,.8)[self.gesture.currentIndex()])
+            else:
+                self.stage=Pilot(self,self.profile)
             self.stage.setScreen(self.screen())
             self.stage.setGeometry(self.screen().geometry())
             self.stage.showFullScreen()
@@ -475,6 +911,8 @@ class Lab(QWidget):
         self.stage = Stage(
             self, CAL if task in (HEAD,FULL) else task, MODES.index(self.mode.currentText()), self.profile, self.smooth.isChecked()
         )
+        if append:
+            self.stage.before_append = self.profile["model"]
         if task in (HEAD,FULL):
             self.stage.aligning=True
             self.stage.full_head = task==FULL
@@ -492,6 +930,12 @@ class Lab(QWidget):
         text=f"Удержано целей: {len(success)} из {len(rows)}."
         if success:
             text+=f" Медиана времени до удержания: {np.median(success):.1f} с."
+        for row in rows:
+            if row["trial"] in (2,3) and "motion_frames" in row:
+                counts = row["motion_frames"]
+                label = "верхней" if row["trial"]==2 else "нижней"
+                text += (f"\nНа {label} цели: движение вниз — {counts['down']} кадров из {counts['total']}, "
+                         f"вверх — {counts['up']}, без прогноза — {counts['missing']}.")
         QMessageBox.information(self,PILOT,text+
             "\nИзмеряется положение виртуального указателя. Управление Windows осталось выключенным.")
 
@@ -509,6 +953,39 @@ class Lab(QWidget):
         if stage.settings != self.key():
             raise RuntimeError("Настройки изменились. Прогон отменён.")
         duration = monotonic() - stage.started
+        if stage.task==CAL and getattr(stage,"refining",False):
+            from .personal import refine_edges
+            refined = refine_edges(self.profile["model"],stage.groups)
+            from .profile_check import validate
+            updated = dict(self.profile,model=refined,stimulus=stage.style,
+                           calibration_s=self.profile["calibration_s"]+duration)
+            validate(updated,self.key())
+            self.profile = updated
+            self.undo_edges.show()
+            self.saved.setText("Уточнение включено на этот сеанс.")
+            self.use_net.setChecked(False)
+            stage.start_check(self.profile)
+            return
+        if hasattr(stage,"public_base"):
+            if stage.task == CAL:
+                centers = np.array([np.median(g[:,:10],0) for g in stage.groups])
+                head = transfer.adapt(stage.public_base,centers,stage.targets)
+                stage.personal = False  # bypass personal controls and the Windows admission test
+                stage.start_check(dict(model={"transfer":head},calibration_s=duration))
+                return
+            meta = dict(stage.settings,engine=transfer.LABEL,route="5 точек • MPIIFaceGaze",
+                        protocol="Общая сеть • CC BY-NC-SA 4.0",scenario=stage.task,
+                        calibration_s=stage.profile["calibration_s"],captured=stage.captured,
+                        duration_s=len(stage.targets)*(stage.duration-stage.grace),
+                        wall_s=duration,expected_trials=len(stage.targets),
+                        valid_trials=len({r["trial"] for r in stage.rows if r["pred"] is not None}))
+            self.history.add(meta,stage.rows)
+            stats = summarize(meta,stage.rows)
+            result = ("Нет пригодных прогнозов." if stats["median_px"] is None else
+                      f"Медиана / P95: {stats['median_px']:.0f} / {stats['p95_px']:.0f} px.\n"
+                      f"Попадания: {stats['hits']}/{stats['processed']} кадров. Потери: {stats['loss_rate']:.0%}.")
+            QMessageBox.information(self,transfer.LABEL,result+"\nОсновной профиль не изменён.")
+            return
         if stage.task == CAL:
             if stage.aligning:
                 try:
@@ -518,6 +995,7 @@ class Lab(QWidget):
                         # Pose residuals belong to this session and must not silently
                         # carry over to another seating position on a later launch.
                         self.save_profile(dict(key=self.key(),model=base,calibration_s=duration))
+                        self.train_net(stage.groups[:19],TRAIN)
                     else:
                         model = compensated(stage.profile["model"],stage.groups)
                 except ValueError as e:
@@ -527,7 +1005,9 @@ class Lab(QWidget):
                 self.profile = dict(self.profile,model=model,alignment_s=duration,head_fit="full" if stage.full_head else "realign")
                 stage.start_check(self.profile)
                 return
-            if stage.personal:
+            if stage.seated:
+                model = seating.fit_seats(stage.groups, self.gf.isChecked())
+            elif stage.personal:
                 model = fit_personal(stage.groups,stage.targets,self.gf.isChecked())
             elif stage.motion:
                 model = fit_paths(stage.groups)
@@ -538,8 +1018,15 @@ class Lab(QWidget):
                         self.engine.currentText()
                     ]
                 model = train(stage.groups, stage.targets, native)
-            profile = dict(key=self.key(), model=model, calibration_s=duration)
+            profile = dict(key=self.key(), model=model, calibration_s=duration,
+                           stimulus=stage.style)
+            if hasattr(stage,"before_append"):
+                from .personal import append_calibration
+                profile = dict(self.profile,model=append_calibration(stage.before_append,model),
+                               calibration_s=self.profile["calibration_s"]+duration,stimulus=stage.style)
             self.save_profile(profile)
+            if stage.personal:
+                self.train_net(stage.groups,stage.targets)
             self.saved.setText(
                 f"Собрано: {len(stage.groups)} за {duration:.1f} с. Проверьте точность."
             )
@@ -635,11 +1122,29 @@ class Lab(QWidget):
                 meta["scenario"] += " (изменение не подтверждено)"
             meta["omit_angle"] = True
         if stage.personal and stage.task==SCENARIOS[0]:
+            self.tabs.setCurrentIndex(0)
+            if "edge_map" in stage.profile["model"]:
+                meta["protocol"] += " + уточнение краёв"
+            meta["stimulus"] = stage.profile.get("stimulus",0)
+            if stage.seated:
+                meta["omit_angle"] = True
+                meta["pose_verified"] = seating.verified(stage.rows)
             allowed,details = paired_reports(self.history,meta,stage)
+            details += "\n"+self.net_info.text()
+            if "edge_map" in stage.profile["model"]:
+                details += "\nУточнение действует до смены профиля или выхода. Файл профиля не изменён."
+                allowed = False  # perimeter check is diagnostic, not desktop authorization
+            elif self.mode.currentText()==seating.ROUTE and not stage.seated:
+                details += "\nСерия сохранена. Различий поз недостаточно для отдельной поправки."
+            if stage.seated:
+                details += "\n" + seating.report(stage.comparison.get("Мой взгляд · фильтр",[]),meta["screen"])
+                allowed = allowed and meta["pose_verified"]
             stage.pointer_eligible = allowed
             needs_pose = "head" in stage.profile["model"]
             self.cursor_button.setEnabled(allowed and not needs_pose and sys.platform=="win32")
             summary = "Порог пройден. Курсор включается вручную." if allowed else "Курсор выключен: недостаточная точность или полнота."
+            if "edge_map" in stage.profile["model"]:
+                summary = "Уточнение активно. Проверка краёв не включает прямое наведение Windows."
             self.saved.setText(summary)
             if stage.aligning:
                 if allowed:
@@ -652,13 +1157,16 @@ class Lab(QWidget):
                 self.saved.setText(summary)
             QMessageBox.information(self,"Сравнение на одних кадрах",
                 "Медиана / P95   •   меньше лучше\n\n"+details+"\n\n"+summary+
-                "\nВсе строки включают время общего анализа.")
+                "\nПопадание — кадр в зоне ±5,5% ширины и ±7,5% высоты."
+                "\nОшибка считается по кадрам с прогнозом. Скачок — между кадрами одной цели.")
             return
         self.history.add(meta, stage.rows)
         self.tabs.setCurrentWidget(self.history)
         self.saved.setText(f"Целей с прогнозом: {meta['valid_trials']}/{len(stage.targets)}")
 
     def save_profile(self,profile):
+        from .profile_check import validate
+        validate(profile,self.key())
         path = self.path()
         path.parent.mkdir(exist_ok=True, parents=True)
         tmp = path.with_suffix(".tmp")
@@ -670,28 +1178,50 @@ class Lab(QWidget):
         self.load()
 
     def closeEvent(self, event):
+        self.closing = True
         self.disarm()
         if self.stage:
             self.stage.close()
         if self.worker:
-            self.worker.done.set()
+            self.worker.request_stop()
             self.worker.join(2)
         super().closeEvent(event)
 
 
+STYLE = """
+QWidget {background:#08121f; color:#e7f2fc; font: 10pt "Segoe UI";}
+QLabel {background:transparent;}
+QLabel#title {font-size:21px; font-weight:700; color:#65f5bf;}
+QLabel#heading {font-size:18px; font-weight:600; padding:6px 0;}
+QLabel#preview, QLabel#status {background:#102438; color:#abd4ef; border-radius:9px; padding:10px;}
+QScrollArea, QTabWidget::pane {border:0;}
+QTabBar::tab {padding:10px 15px; color:#a0bdd3; border-bottom:2px solid #21374e;}
+QTabBar::tab:selected {color:#65f5bf; border-bottom-color:#65f5bf;}
+QPushButton, QComboBox, QSpinBox, QDoubleSpinBox {
+  padding:7px; background:#142a40; border:1px solid #33516b; border-radius:6px;}
+QPushButton:hover, QComboBox:hover {background:#204362; border-color:#77caff;}
+QPushButton:pressed {background:#175453;}
+QPushButton#primary {background:#65f5bf; color:#081c24; font-weight:600; padding:9px;}
+QPushButton#primary:hover {background:#92ffdb;}
+QPushButton:disabled, QPushButton#primary:disabled, QComboBox:disabled, QSpinBox:disabled {color:#8297ac; background:#0f1b29;}
+QAbstractItemView {selection-background-color:#175453; selection-color:white;}
+QHeaderView::section {background:#14263c; padding:5px;}
+QToolTip {color:white;background:#14263c;}
+"""
+
 def main():
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
-    app.setStyleSheet(
-        "QPushButton, QComboBox, QSpinBox, QDoubleSpinBox {padding: 5px;} "
-        "QTabBar::tab {padding: 9px 18px;} QLabel {font-size: 13px;}"
-    )
+    app.setStyleSheet(STYLE)
     lab = Lab()
     primary = app.primaryScreen()
     lab.setScreen(primary)
+    lab.resize(lab.size().boundedTo(primary.availableGeometry().size()*.93))
     lab.move(primary.availableGeometry().center()-lab.rect().center())
-    lab.engine.setCurrentText(PERSONAL)
+    lab.restore_setup()
+    app.aboutToQuit.connect(lab.remember_setup)
     lab.show()
+    lab.windowHandle().screenChanged.connect(lab.load)
     lab.load()
     return app.exec()
 

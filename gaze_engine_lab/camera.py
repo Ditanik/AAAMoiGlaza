@@ -72,7 +72,8 @@ class Analyzer(VisionPipeline):
         points = self._landmarker.points
         eyes = []
         if points is not None and np.isfinite(points).all() and len(points) >= 478:
-            points *= frame.shape[1::-1]
+            # Keep the landmarker output normalized for independent lid tracking.
+            points = points * frame.shape[1::-1]
             for pair in ([33, 133], [362, 263]):
                 a, b = points[pair]
                 x, y = np.rint((a + b) / 2).astype(int)

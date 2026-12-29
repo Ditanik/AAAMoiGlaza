@@ -50,24 +50,43 @@ class Fixation:
         if t - self.last > 0.55 or features is None or geometry is None:
             self.window.clear()
         self.last = t
-        if features is None or geometry is None:
-            self.message = "Проверьте видимость глаз"
+        if geometry is None:
+            self.message = "Лицо не видно — вернитесь в кадр"
+            return
+        if features is None:
+            self.message = "Глаза не видны — смотрите на цель и проверьте свет"
             return
         w = self.window
         w.append((t, geometry, features))
-        while len(w) > 7 and t - w[1][0] >= 0.72:
+        # Keep one extra frame at low frame rates (about 7.5 FPS): a single
+        # noisy frame is excluded by stable_fixation_frames while the seven
+        # clean frames still have to cover 0.72 s. Two noisy frames in the
+        # eight-frame window are still rejected.
+        while len(w) > 8 and t - w[1][0] >= 0.72:
             w.pop(0)
         self.message = f"Сбор {min(100, int(100 * min(len(w) / 7, (t - w[0][0]) / 0.72)))}%"
         if len(w) < 7 or t - w[0][0] < 0.72:
             return
-        g = np.array([r[1] for r in w])
+        g = np.array([r[1] for r in w],float)
         clean = stable_fixation_frames(g)
+        if clean is None and g.shape[1:] == (10,) and np.isfinite(g).all():
+            # A smooth small translation during a fixation is not a glance.
+            # Remove only a bounded linear trend for the pose stability test;
+            # keep the raw iris coordinates, timestamps and training vectors.
+            t_rel = np.array([r[0] for r in w])
+            t_rel = (t_rel-t_rel.mean()) / np.ptp(t_rel)
+            slope = t_rel @ g[:,4:] / (t_rel @ t_rel)
+            if np.all(abs(slope) <= [.10,.10,.10,.045,.045,.025]):
+                g = g.copy()
+                g[:,4:] -= t_rel[:,None]*slope
+                clean = stable_fixation_frames(g)
         if clean is None:
-            self.message = "Удерживайте голову и взгляд неподвижно"
+            self.message = "Смотрите на цель ещё немного"
             return
         mask = [np.any(np.all(clean == row, axis=1)) for row in g]
         kept = [row for row, valid in zip(w, mask) if valid]
         if kept[-1][0] - kept[0][0] < 0.65:
+            self.message = "Удерживайте взгляд на цели ещё немного"
             return
         return np.array([r[2] for r in kept])
 
@@ -94,7 +113,10 @@ def _svr(payload):
 def predict(model, x):
     if "personal" in model:
         from .personal import estimate
-        return estimate(model,x)
+        base = estimate(model,x)
+        if "_net" in model:
+            return .75*base + .25*model["_net"].predict(x)
+        return base
     if "svr" in model:
         return _svr(model["svr"]).predict(x)
     if "gazetrack" in model:

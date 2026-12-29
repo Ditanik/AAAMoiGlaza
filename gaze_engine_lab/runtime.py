@@ -1,7 +1,8 @@
 """Inference worker. The engine never receives the target, mouse or profile."""
 
 from dataclasses import dataclass
-from queue import Queue, Full
+import os
+from queue import Queue, Full, Empty
 from threading import Thread, Event, Lock
 from time import monotonic
 import psutil
@@ -56,6 +57,7 @@ class Sample:
     ram: float
     gpu_mib: float | None = None
     angles: tuple | None = None
+    aperture: tuple | None = None
 
 
 class Worker(Thread):
@@ -71,10 +73,26 @@ class Worker(Thread):
         self.queue = Queue(4)
         self.error = None
 
+    def request_stop(self):
+        self.done.set()
+        with self.capture.cv:
+            self.capture.stop.set()
+            self.capture.cv.notify_all()
+
     def run(self):
         analyzer = engine = None
         try:
+            if os.environ.get("GAZE_FETCH_ON_CAMERA")=="1":
+                from .camera import face_model
+                from .ov_fetch import verified_model
+                face_model(download=True)
+                if self.name in (OV, PERSONAL) and not self.done.is_set():
+                    verified_model(download=True)
+                if self.done.is_set():
+                    return
             engine = build(self.name, self.device,self.with_gf)
+            if self.done.is_set():
+                return
             analyzer = Analyzer()
             proc = psutil.Process()
             cpu = proc.cpu_percent()
@@ -92,6 +110,8 @@ class Worker(Thread):
             first = True
             while not self.done.is_set():
                 packet = self.capture.take(15 if first else 2.5)
+                if self.done.is_set():
+                    break
                 if packet is None:
                     self.error = self.capture.error
                     break
@@ -108,6 +128,7 @@ class Worker(Thread):
                         import torch
 
                         gpu = torch.cuda.memory_allocated() / 2**20
+                from .blink import aperture
                 sample = Sample(
                     t,
                     seq,
@@ -121,13 +142,20 @@ class Worker(Thread):
                     proc.memory_info().rss / 2**20,
                     gpu,
                     analyzer._landmarker.angles,
+                    aperture(analyzer._landmarker.points, analysis_frame.shape) if self.name == PERSONAL else None,
                 )
                 try:
                     self.queue.put_nowait(sample)
                 except Full:
-                    pass
+                    # Preserve fresh capture timestamps after a busy UI frame.
+                    try:
+                        self.queue.get_nowait()
+                    except Empty:
+                        pass
+                    self.queue.put_nowait(sample)
         except Exception as e:
-            self.error = f"{type(e).__name__}: {e}"
+            if not self.done.is_set():
+                self.error = f"{type(e).__name__}: {e}"
         finally:
             self.capture.stop.set()
             for obj in (analyzer, engine):

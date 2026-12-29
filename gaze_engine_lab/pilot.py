@@ -31,6 +31,11 @@ class Pilot(QWidget):
         self.settings = owner.key()
         self.screen_px = tuple(self.settings["screen"])
         self.model = profile["model"]
+        self.vertical = None
+        self.center_y = ()
+        self.vertical_note = ""
+        self.tune_y = getattr(owner,"tune_y",None)
+        self.radius = owner.hold_radius.value() if hasattr(owner,"hold_radius") else 0
         self.setWindowTitle(SCENARIO)
         self.setWindowModality(Qt.WindowModality.WindowModal)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
@@ -42,6 +47,8 @@ class Pilot(QWidget):
         self.steering = self.origin = None
         self.capturing_center = True
         self.lost = self.closed = False
+        self.recovery_since = None
+        self.motion_frames = dict(up=0,down=0,missing=0,total=0)
         self.rows = []
         self.endpoint_available = False
         self.reset_dwell()
@@ -53,8 +60,11 @@ class Pilot(QWidget):
     def keyPressEvent(self, event):
         if event.key() == Qt.Key.Key_Escape:
             self.close()
+        elif self.vertical is not None and event.key() in (Qt.Key.Key_Return,Qt.Key.Key_Enter):
+            self.skip_vertical()
         elif event.key() == Qt.Key.Key_Space:
             if not event.isAutoRepeat():
+                self.vertical = None
                 if self.steering is not None:
                     self.steering.recenter(self.origin)
                 self.fix = self.last_valid = None
@@ -63,6 +73,75 @@ class Pilot(QWidget):
                 self.update()
         else:
             super().keyPressEvent(event)
+
+    def start_vertical(self, steering):
+        steering.hold_radius = self.radius
+        self.vertical_note = ""
+        if self.tune_y is None or not self.tune_y.isChecked():
+            return
+        self.vertical = steering
+        steering.vertical_gains = (1.,1.)
+        self.v_samples = [[],[]]
+        self.v_step = 0
+        self.v_since = None
+        self.v_last = -1.
+        self.update()
+
+    def skip_vertical(self):
+        self.vertical = None
+        self.last_valid = monotonic()
+        self.lost = False
+        self.update()
+
+    def collect_vertical(self, sample):
+        if self.vertical is None:
+            return False
+        now = monotonic()
+        if self.v_since is None or sample.t <= self.v_last or sample.t < self.v_since+.45:
+            return True
+        if not 0 <= now-sample.t < MAX_SAMPLE_AGE or sample.features is None or sample.obs.features is None:
+            return True
+        if not np.isfinite(sample.features).all() or not np.isfinite(sample.obs.features).all():
+            return True
+        self.v_last = sample.t
+        value = predict(self.model,sample.features)[1]
+        if not np.isfinite(value):
+            return True
+        group = self.v_samples[self.v_step]
+        group.append(value)
+        if len(group)>=5 and sample.t-self.v_since >= 1.05:
+            self.v_step += 1
+            self.v_since = None
+            if self.v_step == 2:
+                self.vertical.tune_vertical(*self.v_samples,self.center_y)
+                self.vertical_note = "Вверх ×%.2f   Вниз ×%.2f" % self.vertical.vertical_gains
+                self.skip_vertical()
+            self.update()
+        return True
+
+    def paint_vertical(self,p):
+        if self.vertical is None:
+            return False
+        now = monotonic()
+        if self.v_since is None:
+            self.v_since = now
+        if now-self.v_since > 5:
+            self.vertical_note = "Мало кадров для настройки • пробел — повтор"
+            self.skip_vertical()
+            return True
+        w,h = self.width(),self.height()
+        y = (.22,.78)[self.v_step]*h
+        p.setPen(QColor("white"))
+        p.drawText(20,32,"Настройка вертикали  •  Смотрите на оранжевую точку  •  Enter — пропустить  •  Esc — выход")
+        p.setPen(QPen(QColor("#ffb34e"),3))
+        p.drawEllipse(QPointF(w/2,y),18.,18.)
+        p.setBrush(QColor("white"))
+        p.drawEllipse(QPointF(w/2,y),4.,4.)
+        if not self.v_step:
+            p.drawText(20,h-24,"1/2   Вверх")
+        else:
+            p.drawText(20,h-24,"2/2   Вниз")
+        return True
 
     def closeEvent(self, event):
         self.closed = True
@@ -81,6 +160,7 @@ class Pilot(QWidget):
     def check_loss(self, now):
         if self.last_valid is not None and not self.lost and now - self.last_valid >= FRESH_FOR:
             self.lost = True
+            self.recovery_since = None
             self.steering.recenter(self.origin)
             self.reset_dwell()
 
@@ -102,6 +182,9 @@ class Pilot(QWidget):
         if not self.isVisible() or self.isMinimized() or self.owner.key() != self.settings:
             self.close()
             return
+        if self.vertical is not None:
+            self.update()
+            return
         if self.expire(now):
             return
         self.check_loss(now)
@@ -118,18 +201,18 @@ class Pilot(QWidget):
             self.close()
             return
         now = monotonic()
+        if self.collect_vertical(sample):
+            return
         if self.expire(now):
             return
         self.check_loss(now)
-        if self.lost:
-            self.update()
-            return
-
         t = sample.t
         if not isfinite(t) or not self.started <= t <= now or (
             self.last_frame is not None and t <= self.last_frame
         ):
             return
+        if self.last_frame is not None and t-self.last_frame >= MAX_SAMPLE_AGE:
+            self.recovery_since = None
         self.last_frame = t
         geometry = sample.obs.features
         raw = None
@@ -141,21 +224,44 @@ class Pilot(QWidget):
             if prediction.shape == (2,) and np.isfinite(prediction).all():
                 raw = prediction
 
+        if self.lost:
+            # Only the virtual exercise resumes here. The steering filter
+            # independently confirms motion on subsequent fresh frames.
+            if raw is None:
+                self.recovery_since = None
+            elif self.recovery_since is None:
+                self.recovery_since = t
+            elif t-self.recovery_since >= .16:
+                self.lost = False
+                self.last_valid = t
+                self.recovery_since = None
+            self.update()
+            return
         if self.capturing_center:
             if self.fix is not None:
                 group = self.fix.push(t, geometry, raw)
                 if group is not None and len(group) >= 7:
                     self.origin = tuple(np.median(group, axis=0))
+                    self.center_y = group[:,1].copy()
                     if self.steering is None:
-                        self.steering = Steering(screen=self.screen_px, origin=self.origin, start=CENTER)
+                        options = {"speed":self.owner.speed.value()/100} if hasattr(self.owner,"speed") else {}
+                        self.steering = Steering(screen=self.screen_px, origin=self.origin, start=CENTER,**options)
                     else:
                         self.steering.recenter(self.origin)
                     self.capturing_center = False
                     self.last_valid = t
+                    if self.attempt_since is None:
+                        self.start_vertical(self.steering)
         elif self.attempt_since is not None and t >= self.attempt_since:
             if t - self.last_valid >= MAX_SAMPLE_AGE:
                 self.reset_dwell()
             point = self.steering.update(t, raw)
+            self.motion_frames["total"] += 1
+            velocity = getattr(self.steering,"velocity",(0,0))[1]
+            if raw is None:
+                self.motion_frames["missing"] += 1
+            elif velocity:
+                self.motion_frames["down" if velocity>0 else "up"] += 1
             if raw is not None:
                 self.last_valid = t
                 self.endpoint_available = True
@@ -176,7 +282,9 @@ class Pilot(QWidget):
         self.rows.append(dict(
             target=list(TARGETS[trial]), pred=endpoint, hit=hit, trial=trial,
             t=t - self.started, elapsed_s=t - self.attempt_since,
+            motion_frames=self.motion_frames.copy(),
         ))
+        self.motion_frames = dict(up=0,down=0,missing=0,total=0)
         self.attempt_since = None
         self.endpoint_available = False
         self.reset_dwell()
@@ -191,6 +299,9 @@ class Pilot(QWidget):
             valid_trials=sum(row["pred"] is not None for row in rows),
             captured=len(TARGETS), duration_s=None, omit_angle=True,
             radius_px=TARGET_RADIUS, dwell_s=DWELL_SECONDS, timeout_s=ATTEMPT_LIMIT,
+            vertical_gains=list(getattr(self.steering,"vertical_gains",(1.,1.))),
+            hold_radius_px=self.radius,
+            speed_percent=self.owner.speed.value() if hasattr(self.owner,"speed") else 100,
         )
         owner = self.owner
         self.close()
@@ -204,12 +315,14 @@ class Pilot(QWidget):
             self.started = now
         if self.capturing_center and self.fix is None:
             self.fix = Fixation(now)
-        if not (self.capturing_center or self.lost) and self.attempt_since is None:
+        if not (self.capturing_center or self.lost or self.vertical is not None) and self.attempt_since is None:
             self.attempt_since = now
 
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.fillRect(self.rect(), QColor("#192432"))
+        if self.paint_vertical(p):
+            return
         w, h = self.width(), self.height()
         center = QPointF(w / 2, h / 2)
 
@@ -233,7 +346,8 @@ class Pilot(QWidget):
 
         hits = sum(row["hit"] for row in self.rows)
         text(27, f"{SCENARIO}  •  Цель {len(self.rows) + 1}/{len(TARGETS)}  •  Попаданий: {hits}")
-        text(50, "Смотрите влево, вправо, вверх или вниз от центра — указатель движется. В центр — тормозит.")
+        text(50, "Смотрите на цель, затем на голубой указатель для остановки." if self.radius else
+             "Смотрите влево, вправо, вверх или вниз от центра — указатель движется. В центр — тормозит.")
         text(73, "Подведите голубой указатель к зелёной цели и удержите его внутри круга.")
         text(h - 40, ENDPOINT_NOTE)
         if self.attempt_since is not None:
@@ -255,9 +369,11 @@ class Pilot(QWidget):
             p.setBrush(QColor("#49ddff" if not self.lost else "#94a4b7"))
             p.drawEllipse(point(self.steering.position), 8., 8.)
         if self.lost:
-            status = "Взгляд потерян. Нажмите пробел и посмотрите в центр."
+            status = "Жду свежие кадры глаз • продолжение автоматически"
         elif self.capturing_center:
             status = f"Смотрите на оранжевую точку  •  {self.fix.message}"
         else:
-            status = self.steering.state
+            status = "Удержание" if self.radius and self.steering.state=="Центр" else self.steering.state
+            if self.vertical_note:
+                status += " • "+self.vertical_note
         text(h - 17, f"Esc — отмена  •  Пробел — заново задать центр  •  {status}")

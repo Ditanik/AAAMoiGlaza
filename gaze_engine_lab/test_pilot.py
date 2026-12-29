@@ -124,7 +124,7 @@ class PilotTests(unittest.TestCase):
         self.assertEqual(row["pred"], steering.position.tolist())
         self.assertNotEqual(row["target"], row["pred"])
 
-    def test_loss_resets_dwell_and_recovery_requires_space(self):
+    def test_loss_resets_dwell_and_space_replaces_center(self):
         self.acquire_center()
         steering = self.pilot.steering
         steering.position = np.array(TARGETS[0])
@@ -144,6 +144,17 @@ class PilotTests(unittest.TestCase):
         np.testing.assert_array_equal(steering.position, TARGETS[0])
         self.assertEqual(self.pilot.attempt_since, start)
         self.assertFalse(self.pilot.rows)
+
+    def test_loss_recovers_from_fresh_frames_even_away_from_center(self):
+        self.acquire_center()
+        start = self.pilot.attempt_since
+        self.clock = start+.4
+        self.pilot.tick(self.clock)
+        self.assertTrue(self.pilot.lost)
+        for dt in (.5,.6,.7):
+            self.sample(start+dt,(.64,.7))
+        self.assertFalse(self.pilot.lost)
+        self.assertFalse(self.pilot.steering.inputs)
 
     def test_real_controller_moves_left_then_brakes_at_center(self):
         with patch("gaze_engine_lab.pilot.Steering", Steering):
@@ -202,6 +213,38 @@ class PilotTests(unittest.TestCase):
         QTest.keyClick(self.pilot, Qt.Key.Key_Escape)
         self.assertIsNone(self.owner.stage)
         self.assertIsNone(self.owner.result)
+
+    def test_vertical_setup_does_not_consume_attempts_and_restores_weak_down(self):
+        p = self.pilot
+        p.tune_y = SimpleNamespace(isChecked=lambda:True)
+        with patch("gaze_engine_lab.pilot.Steering", Steering):
+            self.acquire_center((.5,.5))
+        for y in (.2,.61):
+            p.repaint()
+            self.assertIsNone(p.attempt_since)
+            start = p.v_since
+            for i in range(7):
+                self.sample(start+.5+i*.1,(.5,y))
+                p.tick(self.clock)
+        self.assertIsNone(p.vertical)
+        self.assertFalse(p.rows)
+        self.assertGreater(p.steering.vertical_gains[1],1.5)
+        p.repaint()
+        start = p.attempt_since
+        for i in range(1,11):
+            self.sample(start+i*.1,(.5,.61))
+        self.assertGreater(p.steering.position[1],.57)
+        self.sample(start+1.1,(.5,.5))
+        np.testing.assert_array_equal(p.steering.velocity,[0.,0.])
+
+    def test_vertical_setup_can_be_skipped(self):
+        p = self.pilot
+        p.tune_y = SimpleNamespace(isChecked=lambda:True)
+        self.acquire_center()
+        QTest.keyClick(p,Qt.Key.Key_Return)
+        p.repaint()
+        self.assertIsNone(p.vertical)
+        self.assertIsNotNone(p.attempt_since)
 
     def test_deactivation_cancels_even_during_center_capture(self):
         QApplication.sendEvent(self.pilot, QEvent(QEvent.Type.WindowDeactivate))

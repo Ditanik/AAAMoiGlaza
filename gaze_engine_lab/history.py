@@ -390,6 +390,8 @@ def _columns_for(reports):
         return _ATTEMPT_COLUMNS
     if frames and not attempts:
         columns = list(_COLUMNS)
+        if any("jump_threshold_px" in report.get("meta", {}) for report in frames):
+            columns.extend([("Скачок P95 (px)", "p95_jump_px"), ("Скачок максимум (px)", "max_jump_px")])
         if any("wall_s" in report.get("meta", {}) for report in frames):
             columns.append(("Время выполнения (с)", "wall_s"))
         if any("pose_verified" in report.get("meta", {}) for report in frames):
@@ -810,6 +812,16 @@ class History(QWidget):
     def _show_frame_details(self, report):
         summary = report["summary"]
         details = [f"{label}: {_display(_column_value(report, key))}" for label, key in _COLUMNS]
+        meta = report["meta"]
+        if summary.get("jump_pairs"):
+            details.append(f"Скачок P95 / макс.: {summary['p95_jump_px']:.0f} / "
+                           f"{summary['max_jump_px']:.0f} px ({summary['jump_pairs']} пар)")
+        if "stimulus" in meta:
+            style = {0:"Точка", 1:"Прыгающий шарик", 2:"Шарик и блоки"}.get(meta["stimulus"],"—")
+            details.append("Оформление калибровки: "+style)
+        if report["rows"] and "seat" in report["rows"][0]:
+            from .seating import report as seat_report
+            details.append(seat_report(report["rows"],meta["screen"]))
         details.extend(self._common_details(report))
         details.extend(
             (

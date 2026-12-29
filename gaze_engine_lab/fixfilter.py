@@ -77,8 +77,15 @@ class GazeFilter:
             candidate_distance = math.hypot(*(candidate - position))
             tolerance = max(_CONFIRM_RADIUS, 0.65 * min(distance, candidate_distance))
             if math.hypot(*(point - candidate)) <= tolerance:
-                # Snap to the latest observation without adding a slow EMA tail.
-                self._position = point.copy()
+                # Two noisy estimates a few percent apart are common even
+                # when reading one spot. Ease small relocations; keep large
+                # deliberate gaze changes responsive.
+                if max(distance, candidate_distance) < .16:
+                    midpoint = (candidate + point) / 2
+                    alpha = -math.expm1(-2 * dt / _FIXATION_TAU_S)
+                    self._position = position + alpha * (midpoint - position)
+                else:
+                    self._position = point.copy()
             else:
                 self._candidate = point.copy()
         else:
@@ -91,7 +98,8 @@ class GazeFilter:
             # At <5 FPS or with persistent noise a pair may never confirm.
             # Never keep returning a stale point indefinitely as a live measurement.
             if len(self._pending)>=3:
-                self._position = np.median(self._pending,axis=0)
+                median = np.median(self._pending,axis=0)
+                self._position = (position + median) / 2 if math.hypot(*(median-position)) < .16 else median
                 self._pending.clear()
                 self._candidate = None
 

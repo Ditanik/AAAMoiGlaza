@@ -60,10 +60,68 @@ def frame_error_px(row, screen):
     return math.hypot(*((pred - target) * screen))
 
 
+def frame_jump_px(row, previous, screen):
+    """Длина скачка прогноза между двумя соседними кадрами (px) или None.
+
+    Считается движение самой точки, а не изменение ошибки: масштабирование
+    на физический экран и евклидова норма как в `frame_error_px`. Возвращает
+    None, если неизвестна геометрия экрана или хотя бы в одном кадре нет
+    валидного прогноза. Предсказания за границами экрана не обрезаются.
+    """
+    screen = _positive_vector(screen, 2)
+    previous_pred = _vector(previous.get("pred"), 2)
+    pred = _vector(row.get("pred"), 2)
+    if screen is None or pred is None or previous_pred is None:
+        return None
+    return math.hypot(*((pred - previous_pred) * screen))
+
+
+def fixation_jumps(rows, screen):
+    """Скачки точки между соседними кадрами внутри фиксации (px).
+
+    Фиксация — соседние обработанные записи одного `trial` с одной и той же
+    целью, без пропусков валидной пары координат. Две соседние записи с
+    валидными прогнозами дают один скачок; потеря прогноза, смена цели или
+    испытания разрывает цепочку. Цель неподвижна, поэтому скачок здесь —
+    реальное движение прогноза, а не разность ошибок. Возвращает список длин
+    в физических пикселях или None при неизвестной геометрии экрана.
+    """
+    screen = _positive_vector(screen, 2)
+    if screen is None:
+        return None
+    jumps = []
+    previous_trial = previous_target = previous_pred = None
+    for row in rows:
+        pred = _vector(row.get("pred"), 2)
+        target = _vector(row.get("target"), 2)
+        if (
+            pred is not None
+            and previous_pred is not None
+            and target is not None
+            and previous_target is not None
+            and previous_trial is not None
+            and row.get("trial") == previous_trial
+            and np.array_equal(target, previous_target)
+        ):
+            jumps.append(math.hypot(*((pred - previous_pred) * screen)))
+        previous_trial = row.get("trial")
+        previous_target = target
+        previous_pred = pred
+    return jumps
+
+
 def summarize(meta, rows):
     """Вернуть JSON-совместимую сводку. Доли лежат в диапазоне от 0 до 1."""
     screen = _positive_vector(meta.get("screen"), 2)
     cm = _positive_vector(meta.get("cm"), 3)
+    rows = list(rows)
+    jumps = fixation_jumps(rows, screen) or []
+    jump_threshold = _number(meta.get("jump_threshold_px"))
+    jump_over_px = jump_over_rate = None
+    if jump_threshold is not None and jump_threshold > 0 and jumps:
+        over = [value for value in jumps if value > jump_threshold]
+        jump_over_px = len(over)
+        jump_over_rate = _ratio(len(over), len(jumps))
     regions = {
         f"{y}_{x}": {"frames": 0, "valid": 0, "hits": 0, "errors": []}
         for y in ("top", "middle", "bottom")
@@ -134,6 +192,11 @@ def summarize(meta, rows):
         **_stats(errors_deg, "deg"),
         "jitter_px": float(np.mean(jitter)) if jitter else None,
         "jitter_pairs": len(jitter),
+        **_stats(jumps, "jump_px"),
+        "max_jump_px": float(np.max(jumps)) if jumps else None,
+        "jump_pairs": len(jumps),
+        "jump_over_px": jump_over_px,
+        "jump_over_rate": jump_over_rate,
         "per_region": regions,
         "hit_rate": _ratio(hits, processed),
         "hits": hits,
